@@ -2403,6 +2403,57 @@ struct test_glu_split : public test_case {
     }
 };
 
+// GGML_OP_REL_MASK (per-head mask from a relative-position bias table)
+struct test_rel_mask : public test_case {
+    const int64_t n_head, n_rel, n_kv;
+    const ggml_type mask_type, out_type;
+
+    std::string vars() override {
+        return VARS_TO_STR5(n_head, n_rel, n_kv, mask_type, out_type);
+    }
+
+    test_rel_mask(int64_t n_head = 24, int64_t n_rel = 1025, int64_t n_kv = 4096,
+                  ggml_type mask_type = GGML_TYPE_F16, ggml_type out_type = GGML_TYPE_F16)
+        : n_head(n_head), n_rel(n_rel), n_kv(n_kv), mask_type(mask_type), out_type(out_type) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * table   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_rel);
+        ggml_tensor * rel_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
+        ggml_tensor * mask    = ggml_new_tensor_4d(ctx, mask_type, n_kv, 1, 1, 1);
+        ggml_set_name(table, "table");
+        ggml_set_name(rel_pos, "rel_pos");
+        ggml_set_name(mask, "mask");
+        ggml_tensor * out = ggml_rel_mask(ctx, table, rel_pos, mask, out_type);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 rng(7);
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->type == GGML_TYPE_I32) {
+                std::vector<int32_t> v(ggml_nelements(t));
+                std::uniform_int_distribution<int32_t> d(0, (int32_t) n_rel - 1);
+                for (auto & x : v) { x = d(rng); }
+                ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+            } else if (strcmp(t->name, "mask") == 0) {
+                // a causal-style mask: zeros, then -inf past the valid cells
+                std::vector<float> v(ggml_nelements(t));
+                for (size_t i = 0; i < v.size(); ++i) { v[i] = i < v.size()*3/4 ? 0.0f : -INFINITY; }
+                if (t->type == GGML_TYPE_F16) {
+                    std::vector<ggml_fp16_t> h(v.size());
+                    ggml_fp32_to_fp16_row(v.data(), h.data(), v.size());
+                    ggml_backend_tensor_set(t, h.data(), 0, ggml_nbytes(t));
+                } else {
+                    ggml_backend_tensor_set(t, v.data(), 0, ggml_nbytes(t));
+                }
+            } else {
+                init_tensor_uniform(t, -8.0f, 8.0f);
+            }
+        }
+    }
+};
+
 // GGML_OP_CONV_STEP (short convolution step with state)
 struct test_conv_step : public test_case {
     const int64_t C, T, n_seqs, n_conv;
@@ -12305,6 +12356,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_swiglu_oai(type, { 128, 2, 2, 2 }, v, alpha, limit));
                 }
             }
+        }
+    }
+
+    for (ggml_type mt : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+        for (ggml_type ot : {GGML_TYPE_F16, GGML_TYPE_F32}) {
+            test_cases.emplace_back(new test_rel_mask(24, 1025, 4096, mt, ot));
+            test_cases.emplace_back(new test_rel_mask(24, 1025, 1000, mt, ot));
         }
     }
 

@@ -437,6 +437,7 @@ extern "C" {
 
         GGML_OP_DEPTH_MIX,
         GGML_OP_CONV_STEP,
+        GGML_OP_REL_MASK,
 
         GGML_OP_COUNT,
     };
@@ -1238,6 +1239,16 @@ extern "C" {
             struct ggml_tensor  * w,
             float                 scale,
             bool                  silu);
+
+    // per-head attention mask from a relative-position bias table, one query token:
+    // dst[kv, 0, h] = table[h, rel_pos[kv]] + mask[kv]; table [n_head, n_rel] f32, rel_pos [n_kv] i32, mask [n_kv] f16|f32
+    // -> [n_kv, 1, n_head] of type `type` (f16 for flash attention)
+    GGML_API struct ggml_tensor * ggml_rel_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * table,
+            struct ggml_tensor  * rel_pos,
+            struct ggml_tensor  * mask,
+            enum ggml_type        type);
 
     // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
     GGML_API struct ggml_tensor * ggml_situ_split(

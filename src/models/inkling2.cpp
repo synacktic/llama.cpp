@@ -563,13 +563,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             // instead of being subtracted from the table; the bias plus the mask is built in the head-major gather
             // layout and transposed once by the F16 cast: gather -> add -> cast instead of sub -> gather -> cont -> add -> cast
             ggml_tensor * table = ggml_mul_mat(ctx0, ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head), rel_bias); // [n_head, n_rel]
-            table = ggml_reshape_3d(ctx0, table, n_head, table->ne[1], 1);
 
+            // gather + mask add + convert in one op: [n_kv, 1, n_head] in the attention's mask type
             const auto & mask_in = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw; // [n_kv, 1, 1, 1]
-            ggml_tensor * kq_mask = ggml_add(ctx0, ggml_get_rows(ctx0, table, rel_pos),
-                    ggml_reshape_3d(ctx0, mask_in, 1, n_kv, 1));                                     // [n_head, n_kv, 1]
-            kq_mask = ggml_permute(ctx0, kq_mask, 2, 0, 1, 3);                                         // [n_kv, 1, n_head]
-            kq_mask = cparams.flash_attn ? ggml_cast(ctx0, kq_mask, GGML_TYPE_F16) : ggml_cont(ctx0, kq_mask);
+            ggml_tensor * kq_mask = ggml_rel_mask(ctx0, table, rel_pos, mask_in,
+                    cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
             cb(kq_mask, "kq_mask_rel_pos", il);
 
             cur = build_attn(inp,

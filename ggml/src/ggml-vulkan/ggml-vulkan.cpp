@@ -1216,7 +1216,12 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     vk_fa_tuning_params result{};
     result.path = FA_SCALAR;
 
-    if (device->vendor_id == VK_VENDOR_ID_INTEL) {
+    // top3-hillclimb: GGML_VK_FA_INTEL_SG=16|32 keeps subgroup reductions on Intel (default: disabled, shared memory)
+    static const uint32_t intel_fa_sg = getenv("GGML_VK_FA_INTEL_SG") ? (uint32_t) atoi(getenv("GGML_VK_FA_INTEL_SG")) : 0;
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && intel_fa_sg != 0) {
+        result.subgroup_size = intel_fa_sg;
+        result.disable_subgroups = false;
+    } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         // Disable subgroup use due to performance issues when enforcing subgroup sizes
         result.subgroup_size = 32;
         result.disable_subgroups = true;
@@ -1245,8 +1250,10 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     const bool reduce_block_rows = D & 8 || n_kv < 1024 || device->vendor_id == VK_VENDOR_ID_INTEL;
 
     if (n_rows == 1) {
+        // top3-hillclimb: GGML_VK_FA_BC1 sets the KV block for one-row decode (default 64)
+        static const uint32_t bc1 = getenv("GGML_VK_FA_BC1") ? (uint32_t) atoi(getenv("GGML_VK_FA_BC1")) : 64;
         result.block_rows = 1;
-        result.block_cols = 64;
+        result.block_cols = bc1;
     } else {
         // row_split 1 means higher register use per row, so block size has to be adjusted
         if (result.row_split == 1) {
@@ -4096,6 +4103,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][1], "rel_mask_mf16_of16", rel_mask_mf16_of16_len, rel_mask_mf16_of16_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][0], "rel_mask_mf16_of32", rel_mask_mf16_of32_len, rel_mask_mf16_of32_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][1], "rel_mask_mf32_of16", rel_mask_mf32_of16_len, rel_mask_mf32_of16_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][0], "rel_mask_mf32_of32", rel_mask_mf32_of32_len, rel_mask_mf32_of32_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 4, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
     if (device->subgroup_arithmetic && device->subgroup_basic) {
         // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators
@@ -8230,6 +8241,30 @@ void ggml_vk_depth_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { c_buf, q_buf, s_buf, d_buf }, pc, { n_tokens, 1, 1 });
 }
 
+void ggml_vk_rel_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * table   = dst->src[0];
+    const ggml_tensor * rel_pos = dst->src[1];
+    const ggml_tensor * mask    = dst->src[2];
+
+    vk_pipeline pipeline = ctx->device->pipeline_rel_mask[mask->type == GGML_TYPE_F16][dst->type == GGML_TYPE_F16];
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer t_buf = ggml_vk_tensor_subbuffer(ctx, table,   true);
+    const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, rel_pos, true);
+    const vk_subbuffer m_buf = ggml_vk_tensor_subbuffer(ctx, mask,    true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,     true);
+
+    const uint32_t n_kv   = (uint32_t) rel_pos->ne[0];
+    const uint32_t n_head = (uint32_t) table->ne[0];
+
+    vk_op_rel_mask_push_constants pc = { n_kv, n_head, 0, 0, 0, 0 };
+    init_pushconst_tensor_offsets(ctx, pc, table, rel_pos, mask, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { t_buf, p_buf, m_buf, d_buf }, pc, { n_kv, n_head, 1 });
+}
+
 void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * past = dst->src[0];
     const ggml_tensor * cur  = dst->src[1];
@@ -9439,8 +9474,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
-        if (total_wgs_no_split < shader_core_count * 2) {
-            split_k = shader_core_count * 2 / total_wgs_no_split;
+        // top3-hillclimb: GGML_VK_FA_WG_MULT raises the workgroup target (default 2 per core): with as many heads as
+        // 2x cores a long KV was walked by one workgroup per head
+        static const uint32_t wg_mult = getenv("GGML_VK_FA_WG_MULT") ? std::max(1, atoi(getenv("GGML_VK_FA_WG_MULT"))) : 2;
+        static const uint32_t min_split_kv = getenv("GGML_VK_FA_MIN_SPLIT_KV") ? std::max(1, atoi(getenv("GGML_VK_FA_MIN_SPLIT_KV"))) : 0;
+        if (total_wgs_no_split < shader_core_count * wg_mult) {
+            split_k = shader_core_count * wg_mult / total_wgs_no_split;
+        }
+        if (min_split_kv > 0) {
+            split_k = std::max(1u, std::min(split_k, KV / min_split_kv));
         }
     }
 
@@ -13952,6 +13994,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_conv_step(ctx, compute_ctx, node);
 
         break;
+    case GGML_OP_REL_MASK:
+        ggml_vk_rel_mask(ctx, compute_ctx, node);
+
+        break;
     case GGML_OP_MEAN:
         ggml_vk_mean(ctx, compute_ctx, src0, node);
 
@@ -17262,6 +17308,10 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 return false;
             }
+        case GGML_OP_REL_MASK:
+            return op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_I32 &&
+                   (op->src[2]->type == GGML_TYPE_F16 || op->src[2]->type == GGML_TYPE_F32) &&
+                   (op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
         case GGML_OP_CONV_STEP:
             // conv_step.comp: at most 8 taps, f32
             return op->src[2]->ne[0] <= 8 && op->type == GGML_TYPE_F32;

@@ -1121,9 +1121,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "DEPTH_MIX",
     "CONV_STEP",
+    "REL_MASK",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1241,9 +1242,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "depth_mix(s,x,q)",
     "conv_step(p,x,w)",
+    "rel_mask(t,p,m)",
 };
 
-static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
+static_assert(GGML_OP_COUNT == 104, "GGML_OP_COUNT != 104");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3210,6 +3212,30 @@ struct ggml_tensor * ggml_conv_step(
     result->src[0] = past;
     result->src[1] = cur;
     result->src[2] = w;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_rel_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * table,
+        struct ggml_tensor  * rel_pos,
+        struct ggml_tensor  * mask,
+        enum ggml_type        type) {
+    const int64_t n_head = table->ne[0];
+    const int64_t n_kv   = rel_pos->ne[0];
+
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table));
+    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && ggml_nelements(rel_pos) == n_kv);
+    GGML_ASSERT((mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32) && ggml_nelements(mask) == n_kv && ggml_is_contiguous(mask));
+    GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
+
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, type, n_kv, 1, n_head);
+
+    result->op     = GGML_OP_REL_MASK;
+    result->src[0] = table;
+    result->src[1] = rel_pos;
+    result->src[2] = mask;
 
     return result;
 }

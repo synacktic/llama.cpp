@@ -1,0 +1,30 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+// per-head attention mask from a relative-position bias table, one query token:
+//   dst[kv, 0, h] = table[h, rel_pos[kv]] + mask[kv]   (gather, add and convert in one pass)
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint n_kv; uint n_head;
+    uint t_offset; uint p_offset; uint m_offset; uint d_offset;
+};
+
+layout(binding = 0, std430) readonly buffer T { float data_t[]; };
+layout(binding = 1, std430) readonly buffer P { int data_p[]; };
+layout(binding = 2, std430) readonly buffer M { MASK_TYPE data_m[]; };
+layout(binding = 3, std430) writeonly buffer D { OUT_TYPE data_d[]; };
+
+void main() {
+    const uint kv = gl_GlobalInvocationID.x;
+    const uint h  = gl_GlobalInvocationID.y;
+    if (kv >= n_kv) {
+        return;
+    }
+    const uint r = uint(data_p[p_offset + kv]);
+    const float v = data_t[t_offset + h + r*n_head] + float(data_m[m_offset + kv]);
+    data_d[d_offset + kv + h*n_kv] = OUT_TYPE(v);
+}

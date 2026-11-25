@@ -273,6 +273,11 @@ struct vk_op_conv_step_push_constants {
     float scale; uint32_t silu;
 };
 
+struct vk_op_rel_mask_push_constants {
+    uint32_t n_kv; uint32_t n_head;
+    uint32_t t_offset; uint32_t p_offset; uint32_t m_offset; uint32_t d_offset;
+};
+
 struct vk_op_top_k_mask_push_constants {
     uint32_t n_kv;
     uint32_t n_top;
@@ -1107,6 +1112,14 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.p_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     p.c_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
     p.w_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
+}
+
+template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * ctx, vk_op_rel_mask_push_constants &p, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * src2, const ggml_tensor * src3, ggml_tensor * dst) {
+    GGML_UNUSED(src3);
+    p.t_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
+    p.p_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
+    p.m_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 }
 
