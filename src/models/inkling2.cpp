@@ -462,9 +462,11 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             ggml_tensor * PQ;
             int64_t oK = 0, oV = 0, oQ = 0;
             if (inputs[0] == inputs[1] && inputs[1] == inputs[2]) {
-                PK = PV = PQ = build_lora_mm(W, inputs[0]);
+                // one input: the K and V groups in one GEMV and the Q group in another, each at most 8192 rows
+                // (above that the Vulkan GEMV drops to small workgroups, measured slower on the B390)
+                PK = PV = build_lora_mm(rows(0, 2*n_kg), inputs[0]);
+                PQ = build_lora_mm(rows(2*n_kg, n_qg), inputs[0]);
                 oV = n_kg;
-                oQ = 2*n_kg;
             } else {
                 PK = build_lora_mm(rows(0,      n_kg), inputs[1]);
                 PV = build_lora_mm(rows(n_kg,   n_kg), inputs[2]);

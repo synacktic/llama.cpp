@@ -6343,7 +6343,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         } else {
-            if (m <= 8192 && k >= 1024) {
+            // top3-hillclimb: GGML_VK_DMMV_LARGE_MAX_M moves the large-workgroup cutoff (default 8192 rows)
+            static const uint32_t large_max_m = getenv("GGML_VK_DMMV_LARGE_MAX_M") ? (uint32_t) atoi(getenv("GGML_VK_DMMV_LARGE_MAX_M")) : 8192u;
+            if (m <= large_max_m && k >= 1024) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
@@ -6431,7 +6433,9 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         } else {
-            if (m <= 8192 && k >= 1024) {
+            // top3-hillclimb: GGML_VK_DMMV_LARGE_MAX_M moves the large-workgroup cutoff (default 8192 rows)
+            static const uint32_t large_max_m = getenv("GGML_VK_DMMV_LARGE_MAX_M") ? (uint32_t) atoi(getenv("GGML_VK_DMMV_LARGE_MAX_M")) : 8192u;
+            if (m <= large_max_m && k >= 1024) {
                 dmmv_wg = DMMV_WG_SIZE_LARGE;
             }
         }
