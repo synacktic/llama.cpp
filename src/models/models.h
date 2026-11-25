@@ -2645,6 +2645,12 @@ struct llama_model_inkling2 : public llama_model_base {
     // the layers stored in the file
     virtual int n_layer_phys() const { return hparams.n_layer(); }
 
+    // <arch>.fold = 1 (tools/inkfold.py): conv residual and scale folded into the conv weights, conv_proj taps
+    // lag-reversed, loop gain/forget merged into ctrl_gain = [-forget; gain], relative bias padded and pre-scaled
+    bool fold = false;
+    // <arch>.fold = 2: also the input projections merged into attn_q, rows [k; k_conv_proj; v; v_conv_proj; q; rel; gate; sink]
+    bool fold_proj = false;
+
     // message controllers of the q, k, v and ffn inputs of a looped layer (inkling2_loop)
     enum { LOOP_CTRL_Q, LOOP_CTRL_K, LOOP_CTRL_V, LOOP_CTRL_FFN, LOOP_CTRL_COUNT };
 
@@ -2658,7 +2664,12 @@ struct llama_model_inkling2 : public llama_model_base {
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
-        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold);
+        ggml_tensor * mixed_row(ggml_tensor * mixed, int64_t j);
+        bool folded() const { return static_cast<const llama_model_inkling2 &>(model).fold; }
+        bool folded_proj() const { return static_cast<const llama_model_inkling2 &>(model).fold_proj; }
+        // normalized block stacks by block prefix: {states [n_embd, k, T], states^T [k, n_embd, T]}
+        std::map<std::vector<ggml_tensor *>, std::pair<ggml_tensor *, ggml_tensor *>> mix_cache;
+        ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, bool scaled = true);
         ggml_tensor * convolve(
                 ggml_tensor * cur,
                 ggml_tensor * weight,
@@ -2682,6 +2693,7 @@ struct llama_model_inkling2 : public llama_model_base {
         void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
+        llm_graph_input_attn_kv_iswa        * attn = nullptr;
         llm_graph_input_rs                  * recr = nullptr;
 
         ggml_tensor * inp_out_ids = nullptr;

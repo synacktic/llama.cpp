@@ -536,6 +536,8 @@ struct vk_op_topk_moe_push_constants {
     uint32_t with_norm;
     float output_scale;
     float output_bias;
+    float sum_scale; // weight sum normalization: clamp(sum*sum_scale + sum_bias, clamp_min, clamp_max)
+    float sum_bias;
 };
 
 struct vk_op_add_id_push_constants {
