@@ -245,8 +245,8 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
 // the mix of query j of a mix() result, [n_embd, n_tokens]
 ggml_tensor * llama_model_inkling2::graph::mixed_row(ggml_tensor * mixed, int64_t j) {
     ggml_tensor * row = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
-    // rows of different tokens are strided by the other queries; one token is contiguous already
-    return n_tokens == 1 ? row : ggml_cont(ctx0, row);
+    // rows of different tokens are strided by the other queries; one token or one query is contiguous already
+    return (n_tokens == 1 || mixed->ne[1] == 1) ? row : ggml_cont(ctx0, row);
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
@@ -271,21 +271,20 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
-    // folded weights, one token: one fused conv step (conv + history store). Measured on the B390: decode +1.4% (inkling),
-    // prefill slower (the step walks the tokens serially) and no gain for the qwen3next/qwen35moe convolutions.
-    if (folded() && can_conv_step() && n_tokens == 1) {
-        ggml_tensor * taps  = weight;
-        float         scale = 1.0f;
+    // folded weights, decode and small batches (speculative verify): one fused conv step (conv + history store, the dynamic
+    // taps added per token in the kernel). Measured on the B390: decode +1.4% (inkling); prefill slower (the step walks the
+    // tokens serially, fine for a few); no gain for the qwen3next/qwen35moe convolutions.
+    if (folded() && can_conv_step() && n_seq_tokens <= 8) {
+        ggml_tensor * c3 = ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs);
+        const size_t offs = offset*(n_conv - 1)*ggml_element_size(state);
+        ggml_tensor * out;
         if (dynamic) {
             const int64_t n_heads = dynamic->ne[0]/n_conv;
-            taps = ggml_add(ctx0,
-                    ggml_reshape_3d(ctx0, weight, n_conv, n_channels/n_heads, n_heads),
-                    ggml_reshape_3d(ctx0, dynamic, n_conv, 1, n_heads));
-            taps  = ggml_reshape_2d(ctx0, taps, n_conv, n_channels);
-            scale = 1.0f/sqrtf(2*n_conv + 1);
+            out = build_conv_step(inp, state, past, c3, weight, 1.0f/sqrtf(2*n_conv + 1), false, offs,
+                    ggml_reshape_3d(ctx0, dynamic, n_conv, n_heads, n_tokens));
+        } else {
+            out = build_conv_step(inp, state, past, c3, weight, 1.0f, false, offs);
         }
-        ggml_tensor * out = build_conv_step(inp, state, past, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs),
-                taps, scale, false, offset*(n_conv - 1)*ggml_element_size(state));
         return ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
     }
 

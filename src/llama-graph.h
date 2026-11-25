@@ -1527,9 +1527,10 @@ struct llm_graph_context {
                  size_t   offs) const;
 
     // the fused conv step: act(scale * ssm_conv([past | cur^T], w)) and the store of the new history at byte offset offs
-    // of each row of s, as build_conv_state_store does; only without rollback slots (can_conv_step())
+    // of each row of s, as build_conv_state_store does (with the rollback snapshots when n_rs_seq > 0; not for rs_replay)
     // past [n_conv-1, C, n_seqs], cur [C, n_seq_tokens, n_seqs], w [n_conv, C] -> [C, n_seq_tokens, n_seqs]
-    bool can_conv_step() const { return cparams.n_rs_seq == 0 && !cparams.rs_replay; }
+    bool can_conv_step() const { return !cparams.rs_replay; }
+    mutable ggml_tensor * conv_step_slot_order = nullptr; // shared by the conv steps of one graph (rollback slots)
     ggml_tensor * build_conv_step(
             llm_graph_input_rs * inp,
             ggml_tensor * s,
@@ -1538,7 +1539,8 @@ struct llm_graph_context {
             ggml_tensor * w,
                   float   scale,
                    bool   silu,
-                 size_t   offs) const;
+                 size_t   offs,
+            ggml_tensor * dyn = nullptr) const; // per-token taps [n_conv, n_heads, n_tokens] added to w
 
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,

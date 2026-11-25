@@ -2468,13 +2468,16 @@ struct test_conv_step : public test_case {
     const int64_t C, T, n_seqs, n_conv;
     const bool silu;
     const float scale;
+    const int64_t n_dyn_heads; // 0: no dynamic taps
+    const int64_t n_extra;     // state tail beyond n_conv-1 (rollback snapshots)
 
     std::string vars() override {
-        return VARS_TO_STR6(C, T, n_seqs, n_conv, silu, scale);
+        return VARS_TO_STR8(C, T, n_seqs, n_conv, silu, scale, n_dyn_heads, n_extra);
     }
 
-    test_conv_step(int64_t C = 1024, int64_t T = 1, int64_t n_seqs = 1, int64_t n_conv = 4, bool silu = false, float scale = 1.0f)
-        : C(C), T(T), n_seqs(n_seqs), n_conv(n_conv), silu(silu), scale(scale) {}
+    test_conv_step(int64_t C = 1024, int64_t T = 1, int64_t n_seqs = 1, int64_t n_conv = 4, bool silu = false, float scale = 1.0f,
+                   int64_t n_dyn_heads = 0, int64_t n_extra = 0)
+        : C(C), T(T), n_seqs(n_seqs), n_conv(n_conv), silu(silu), scale(scale), n_dyn_heads(n_dyn_heads), n_extra(n_extra) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         // the past is a view at a channel offset of a wider state, as in the models
@@ -2485,7 +2488,19 @@ struct test_conv_step : public test_case {
         ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, C);
         ggml_set_name(cur, "cur");
         ggml_set_name(w, "w");
-        ggml_tensor * out = ggml_conv_step(ctx, past, cur, w, scale, silu);
+        ggml_tensor * out;
+        ggml_tensor * dyn = nullptr;
+        if (n_dyn_heads > 0) {
+            dyn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv, n_dyn_heads, T*n_seqs);
+            ggml_set_name(dyn, "dyn");
+        }
+        if (n_extra > 0) {
+            out = ggml_conv_step_ext(ctx, past, cur, w, dyn, scale, silu, (int) (n_conv - 1 + n_extra));
+        } else if (dyn) {
+            out = ggml_conv_step_dyn(ctx, past, cur, w, dyn, scale, silu);
+        } else {
+            out = ggml_conv_step(ctx, past, cur, w, scale, silu);
+        }
         ggml_set_name(out, "out");
         return out;
     }
@@ -12384,6 +12399,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_step(300, 3, 2, 4, silu, 1.0f));
         test_cases.emplace_back(new test_conv_step(100, 5, 3, 2, silu, 1.0f));
         test_cases.emplace_back(new test_conv_step(100, 1, 2, 8, silu, 1.0f));
+        test_cases.emplace_back(new test_conv_step(1024, 1, 1, 4, silu, 0.3333333f, 8));
+        test_cases.emplace_back(new test_conv_step(1024, 3, 1, 4, silu, 0.3333333f, 8));
+        test_cases.emplace_back(new test_conv_step(1024, 4, 1, 4, silu, 0.3333333f, 8, 3));
+        test_cases.emplace_back(new test_conv_step(300, 2, 2, 4, silu, 0.5f, 0, 1));
+        test_cases.emplace_back(new test_conv_step(300, 1, 1, 4, silu, 0.5f, 0, 1));
+        test_cases.emplace_back(new test_conv_step(100, 5, 3, 2, silu, 1.0f, 0, 5));
+        test_cases.emplace_back(new test_conv_step(256, 4, 2, 4, silu, 1.0f, 4));
     }
 
     for (int64_t k : {0, 1, 4, 7}) {
@@ -12953,6 +12975,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {1024, 12, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {2000, 10, 1, 1}));
     test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {5438,  3, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {201024, 2, 1, 1}));
+    test_cases.emplace_back(new test_argmax(GGML_TYPE_F32, {8192,  5, 1, 1}));
 
     for (int ne3 : {1, 3}) { // CUDA backward pass only supports ne3 == 1
         test_cases.emplace_back(new test_repeat(GGML_TYPE_F32, {10, 5, 4, ne3}, {1, 1, 1, 1}));
@@ -14243,8 +14267,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_F16, GGML_TYPE_F32, 1, 1, false, 8, 16, 1, 0, false, true));
     test_cases.emplace_back(new test_mul_mat_id_fusion(GGML_TYPE_F16, GGML_TYPE_F32, 16, 16, false, 32, 32, 32, 3, false, true));
 
-    for (int bs : {1, 4, 512}) {
-        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K}) {
+    for (int bs : {1, 2, 3, 4, 512}) {
+        for (ggml_type type_a : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q4_0, GGML_TYPE_Q4_K, GGML_TYPE_IQ4_NL}) {
             for (ggml_type type_b : {GGML_TYPE_F32}) {
                 // test with mul after (ffn_moe_weighted)
                 test_cases.emplace_back(new test_mul_mat_id_fusion(type_a, type_b, 128, 8, false, 768, bs, 2048, 1, true));

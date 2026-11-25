@@ -1438,6 +1438,11 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
 
     // scalar is faster than coopmat when N==1 (top3-hillclimb: GGML_VK_FA_N1_COOPMAT keeps coopmat for N==1, to measure)
     static const bool n1_coopmat = getenv("GGML_VK_FA_N1_COOPMAT") != nullptr;
+    // top3-hillclimb: GGML_VK_FA_SCALAR_MAX_N keeps the scalar path up to this many query rows (speculative verify, GQA rows)
+    static const uint32_t scalar_max_n = getenv("GGML_VK_FA_SCALAR_MAX_N") ? (uint32_t) atoi(getenv("GGML_VK_FA_SCALAR_MAX_N")) : 1;
+    if (n_rows > 1 && n_rows <= scalar_max_n && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
+        path = FA_SCALAR;
+    }
     if (n_rows == 1 && !n1_coopmat && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
         path = FA_SCALAR;
     }
@@ -4044,6 +4049,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     ggml_vk_create_pipeline(device, device->pipeline_argmax_f32, "argmax_f32", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_argmax_f32_large, "argmax_f32_large", argmax_f32_len, argmax_f32_data, "main", 2, sizeof(vk_op_push_constants), {1, 1, 1}, { 512 }, 1);
 
     ggml_vk_create_pipeline(device, device->pipeline_sum_rows_f32, "sum_rows_f32", sum_rows_f32_len, sum_rows_f32_data, "main", 2, sizeof(vk_op_sum_rows_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
     ggml_vk_create_pipeline(device, device->pipeline_cross_entropy_loss_f32, "cross_entropy_loss_f32", cross_entropy_loss_f32_len, cross_entropy_loss_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
@@ -4108,7 +4114,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][0], "rel_mask_mf16_of32", rel_mask_mf16_of32_len, rel_mask_mf16_of32_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][1], "rel_mask_mf32_of16", rel_mask_mf32_of16_len, rel_mask_mf32_of16_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][0], "rel_mask_mf32_of32", rel_mask_mf32_of32_len, rel_mask_mf32_of32_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 4, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 5, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
     if (device->subgroup_arithmetic && device->subgroup_basic) {
         // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators
         const uint32_t dm_sg = (device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) ? 16 : 0;
@@ -8277,6 +8283,7 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const ggml_tensor * past = dst->src[0];
     const ggml_tensor * cur  = dst->src[1];
     const ggml_tensor * w    = dst->src[2];
+    const ggml_tensor * dyn  = dst->src[3];
 
     vk_pipeline pipeline = ctx->device->pipeline_conv_step_f32;
     GGML_ASSERT(pipeline != nullptr);
@@ -8287,9 +8294,11 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const vk_subbuffer c_buf = ggml_vk_tensor_subbuffer(ctx, cur,  true);
     const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,    true);
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,  true);
+    const vk_subbuffer y_buf = dyn ? ggml_vk_tensor_subbuffer(ctx, dyn, true) : w_buf;
 
     const uint32_t C      = (uint32_t) w->ne[1];
     const uint32_t n_seqs = (uint32_t) cur->ne[2];
+    const uint32_t n_dyn_heads = dyn ? (uint32_t) dyn->ne[1] : 1;
 
     vk_op_conv_step_push_constants pc = {
         C, (uint32_t) cur->ne[1], n_seqs, (uint32_t) w->ne[0],
@@ -8298,10 +8307,12 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
         ggml_vk_nb_elem(w, 1),
         0, 0, 0, 0,
         ggml_get_op_params_f32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
+        dyn ? 1u : 0u, C / n_dyn_heads, n_dyn_heads, 0,
+        ggml_get_op_params_i32(dst, 3) > 0 ? (uint32_t) ggml_get_op_params_i32(dst, 3) : (uint32_t) w->ne[0] - 1,
     };
-    init_pushconst_tensor_offsets(ctx, pc, past, cur, w, nullptr, dst);
+    init_pushconst_tensor_offsets(ctx, pc, past, cur, w, dyn, dst);
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, c_buf, w_buf, d_buf }, pc, { C, n_seqs, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, c_buf, w_buf, d_buf, y_buf }, pc, { C, n_seqs, 1 });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -8947,15 +8958,22 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         stride_batch_y = src1->nb[2] / ggml_type_size(src1->type);
     }
 
-    const uint32_t max_groups_x = ctx->device->properties.limits.maxComputeWorkGroupCount[0];
+    // x: the (expert slot, token) pairs, y (+ z): the row blocks (mul_mat_vec_base.glsl MMV_ROW_BLOCK); the pipelines divide
+    // x by their rows per workgroup, so x is given in rows
+    const uint32_t rows_per_wg = dmmv->wg_denoms[0];
+    const uint32_t max_groups_y = ctx->device->properties.limits.maxComputeWorkGroupCount[1];
 
-    uint32_t groups_x = ne01;
+    uint32_t groups_y = CEIL_DIV((uint32_t) ne01, rows_per_wg);
     uint32_t groups_z = 1;
 
-    if (ne01 > max_groups_x) {
+    if (groups_y > max_groups_y) {
         groups_z = 64;
-        groups_x = CEIL_DIV(groups_x, groups_z);
+        groups_y = CEIL_DIV(groups_y, groups_z);
     }
+
+    // one dispatch for all tokens (default) lets the tokens that share an expert share its reads;
+    // GGML_VK_MMVID_LOOP=1 restores one dispatch per token (A/B)
+    static const bool per_token = getenv("GGML_VK_MMVID_LOOP") != nullptr && atoi(getenv("GGML_VK_MMVID_LOOP")) != 0;
 
     uint32_t fusion_flags = 0;
 
@@ -8980,8 +8998,9 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
         fusion_flags |= MAT_VEC_FUSION_FLAGS_SCALE1;
     }
 
-    // Loop over the batch dimension
-    for (uint32_t expert_i1 = 0; expert_i1 < nei1; ++expert_i1) {
+    const uint32_t n_disp  = per_token ? (uint32_t) nei1 : 1u;
+    const uint32_t n_pairs = per_token ? (uint32_t) nei0 : (uint32_t) (nei0 * nei1);
+    for (uint32_t expert_i1 = 0; expert_i1 < n_disp; ++expert_i1) {
         const vk_mat_vec_id_push_constants pc = {
             (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, (uint32_t)(ne20 * ne21),
@@ -8997,7 +9016,7 @@ static void ggml_vk_mul_mat_vec_id_q_f16(ggml_backend_vk_context * ctx, vk_conte
                 d_F1,
                 d_ids,
             },
-            pc, { groups_x, (uint32_t)nei0, groups_z });
+            pc, { n_pairs * rows_per_wg, groups_y, groups_z });
     }
 
     if (x_non_contig) {
@@ -10312,7 +10331,8 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_ARGMAX:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_I32) {
-            return ctx->device->pipeline_argmax_f32;
+            // one subgroup per row walks a 200K vocab serially (~0.65 ms on the B390); 512 invocations per long row
+            return src0->ne[0] >= 8192 ? ctx->device->pipeline_argmax_f32_large : ctx->device->pipeline_argmax_f32;
         }
         return nullptr;
     case GGML_OP_COUNT_EQUAL:
@@ -15108,10 +15128,10 @@ bool ggml_vk_can_fuse(const ggml_backend_vk_context * ctx, const struct ggml_cgr
         if (get_misalign_bytes(ctx, scale) != 0) {
             return false;
         }
-        // shader only indexes by expert index
+        // shader indexes the scale by (slot, token): [1, n_slots, n_tokens], contiguous (checked above)
         if (scale->ne[0] != 1 ||
             scale->ne[1] != mul->ne[1] ||
-            scale->ne[2] != 1 ||
+            scale->ne[2] != mul->ne[2] ||
             scale->ne[3] != 1) {
             return false;
         }
@@ -16236,7 +16256,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
     // inkling2 decode (graphs with a one-token DEPTH_MIX): tg +2.3% at 48. GGML_VK_GRAPH_LOOKAHEAD overrides.
     int lookahead = 20;
     for (int i = 0; i < graph->n_nodes; ++i) {
-        if (graph->nodes[i]->op == GGML_OP_DEPTH_MIX && ggml_nrows(graph->nodes[i]->src[0]) == 1) {
+        if (graph->nodes[i]->op == GGML_OP_DEPTH_MIX && ggml_nrows(graph->nodes[i]->src[0]) <= 8) {
             lookahead = 48;
             break;
         }

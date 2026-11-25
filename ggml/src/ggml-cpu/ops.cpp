@@ -2977,7 +2977,7 @@ void ggml_compute_forward_depth_mix(
     }
 }
 
-// ggml_compute_forward_conv_step: out = act(scale * ssm_conv([past | cur^T], w)), state = last n_conv-1 inputs
+// ggml_compute_forward_conv_step: out = act(scale * ssm_conv([past | cur^T], w)), state = last n_tail inputs
 
 void ggml_compute_forward_conv_step(
         const ggml_compute_params * params,
@@ -2986,6 +2986,7 @@ void ggml_compute_forward_conv_step(
     const ggml_tensor * past = dst->src[0];
     const ggml_tensor * cur  = dst->src[1];
     const ggml_tensor * w    = dst->src[2];
+    const ggml_tensor * dyn  = dst->src[3]; // optional [n_conv, n_heads, T*n_seqs]
 
     const float scale = ggml_get_op_params_f32(dst, 0);
     const bool  silu  = ggml_get_op_params_i32(dst, 1) != 0;
@@ -2994,6 +2995,8 @@ void ggml_compute_forward_conv_step(
     const int64_t C      = w->ne[1];
     const int64_t T      = cur->ne[1];
     const int64_t n_seqs = cur->ne[2];
+
+    const int64_t n_tail = ggml_get_op_params_i32(dst, 3) > 0 ? ggml_get_op_params_i32(dst, 3) : nc - 1;
 
     float * out   = (float *) dst->data;
     float * state = out + C*T*n_seqs;
@@ -3013,7 +3016,12 @@ void ggml_compute_forward_conv_step(
         for (int64_t t = 0; t < T; ++t) {
             float sum = 0.0f;
             for (int64_t k = 0; k < nc; ++k) {
-                sum += x[t + k]*wc[k];
+                float tap = wc[k];
+                if (dyn) {
+                    const int64_t h = c / (C / dyn->ne[1]);
+                    tap += ((const float *) dyn->data)[k + nc*(h + dyn->ne[1]*(t + T*s))];
+                }
+                sum += x[t + k]*tap;
             }
             float o = sum*scale;
             if (silu) {
@@ -3021,8 +3029,8 @@ void ggml_compute_forward_conv_step(
             }
             out[(s*T + t)*C + c] = o;
         }
-        for (int64_t k = 0; k < nc - 1; ++k) {
-            state[(s*C + c)*(nc - 1) + k] = x[T + k];
+        for (int64_t k = 0; k < n_tail; ++k) {
+            state[(s*C + c)*n_tail + k] = x[nc - 1 + T - n_tail + k];
         }
     }
 }

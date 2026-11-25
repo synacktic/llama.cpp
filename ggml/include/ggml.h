@@ -1240,6 +1240,30 @@ extern "C" {
             float                 scale,
             bool                  silu);
 
+    // the same with input-dependent taps added per token: taps[k, c, t] = w[k, c] + dyn[k, c / (C/n_heads), t],
+    // dyn [n_conv, n_heads, n_seq_tokens*n_seqs] (inkling2 dynamic convolutions)
+    GGML_API struct ggml_tensor * ggml_conv_step_dyn(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * dyn,
+            float                 scale,
+            bool                  silu);
+
+    // either of the above (dyn may be NULL) with a longer state tail: the state block is the last n_tail columns of x,
+    // [n_tail, C, n_seqs], n_conv-1 <= n_tail <= n_conv-1 + n_seq_tokens (recurrent rollback snapshots are overlapping
+    // n_conv-1 windows of it)
+    GGML_API struct ggml_tensor * ggml_conv_step_ext(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * w,
+            struct ggml_tensor  * dyn,
+            float                 scale,
+            bool                  silu,
+            int                   n_tail);
+
     // per-head attention mask from a relative-position bias table:
     // dst[kv, t, h] = table[h, rel_pos[kv, t], t] - sinks[h, t] + mask[kv, t]
     // table [n_head, n_rel, T] f32 (any strides), rel_pos [n_kv, T] i32, mask [n_kv, T] f16|f32 (contiguous),

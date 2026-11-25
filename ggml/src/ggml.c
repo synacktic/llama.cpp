@@ -3185,13 +3185,15 @@ struct ggml_tensor * ggml_depth_mix(
     return result;
 }
 
-struct ggml_tensor * ggml_conv_step(
+struct ggml_tensor * ggml_conv_step_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * past,
         struct ggml_tensor  * cur,
         struct ggml_tensor  * w,
+        struct ggml_tensor  * dyn,
         float                 scale,
-        bool                  silu) {
+        bool                  silu,
+        int                   n_tail) {
     const int64_t n_conv = w->ne[0];
     const int64_t C      = w->ne[1];
     const int64_t T      = cur->ne[1];
@@ -3201,19 +3203,48 @@ struct ggml_tensor * ggml_conv_step(
     GGML_ASSERT(n_conv >= 2 && ggml_is_contiguous(w));
     GGML_ASSERT(past->ne[0] == n_conv - 1 && past->ne[1] == C && past->ne[2] == n_seqs && past->nb[0] == sizeof(float));
     GGML_ASSERT(cur->ne[0] == C && cur->nb[0] == sizeof(float) && cur->ne[3] == 1);
+    GGML_ASSERT(n_tail >= n_conv - 1 && n_tail <= n_conv - 1 + T);
 
-    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C*T*n_seqs + (n_conv - 1)*C*n_seqs);
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C*T*n_seqs + n_tail*C*n_seqs);
 
     ggml_set_op_params_f32(result, 0, scale);
     ggml_set_op_params_i32(result, 1, silu ? 1 : 0);
     ggml_set_op_params_i32(result, 2, (int32_t) T);
+    ggml_set_op_params_i32(result, 3, n_tail);
 
     result->op     = GGML_OP_CONV_STEP;
     result->src[0] = past;
     result->src[1] = cur;
     result->src[2] = w;
 
+    if (dyn) {
+        GGML_ASSERT(dyn->type == GGML_TYPE_F32 && ggml_is_contiguous(dyn));
+        GGML_ASSERT(dyn->ne[0] == w->ne[0] && w->ne[1] % dyn->ne[1] == 0 && ggml_nrows(dyn) == dyn->ne[1]*cur->ne[1]*cur->ne[2]);
+        result->src[3] = dyn;
+    }
+
     return result;
+}
+
+struct ggml_tensor * ggml_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * w,
+        float                 scale,
+        bool                  silu) {
+    return ggml_conv_step_ext(ctx, past, cur, w, NULL, scale, silu, (int) w->ne[0] - 1);
+}
+
+struct ggml_tensor * ggml_conv_step_dyn(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * w,
+        struct ggml_tensor  * dyn,
+        float                 scale,
+        bool                  silu) {
+    return ggml_conv_step_ext(ctx, past, cur, w, dyn, scale, silu, (int) w->ne[0] - 1);
 }
 
 struct ggml_tensor * ggml_rel_mask(

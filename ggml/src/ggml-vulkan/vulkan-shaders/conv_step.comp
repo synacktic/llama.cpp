@@ -3,8 +3,9 @@
 #extension GL_EXT_control_flow_attributes : require
 
 // One causal short-convolution step with its state, one invocation per (channel, sequence):
-//   x = [past[0..n_conv-1) | cur[0..T)], out[t] = act(scale * sum_k x[t + k]*w[k]), state = x[T..T + n_conv-1)
-// out [C, T, n_seqs] then the new state [n_conv-1, C, n_seqs], both in dst. n_conv <= MAX_CONV (checked in supports_op).
+//   x = [past[0..n_conv-1) | cur[0..T)], out[t] = act(scale * sum_k x[t + k]*w[k]), state = x[n_conv-1+T-n_tail..n_conv-1+T)
+// out [C, T, n_seqs] then the state tail [n_tail, C, n_seqs] (n_tail >= n_conv-1: rollback snapshots), both in dst.
+// n_conv <= MAX_CONV (checked in supports_op).
 
 #define MAX_CONV 8
 
@@ -18,12 +19,15 @@ layout(push_constant) uniform parameter
     uint w_nb1;
     uint p_offset; uint c_offset; uint w_offset; uint d_offset;
     float scale; uint silu;
+    uint has_dyn; uint ch_per_head; uint n_heads; uint y_offset;
+    uint n_tail;
 };
 
 layout(binding = 0, std430) readonly buffer P { float data_p[]; };
 layout(binding = 1, std430) readonly buffer X { float data_x[]; };
 layout(binding = 2, std430) readonly buffer W { float data_w[]; };
 layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+layout(binding = 4, std430) readonly buffer Y { float data_y[]; };   // dynamic taps [nc, n_heads, T*n_seqs]
 
 void main() {
     const uint c = gl_GlobalInvocationID.x;
@@ -39,17 +43,35 @@ void main() {
         wv[k]  = (k < nc)     ? data_w[w_offset + c*w_nb1 + k]           : 0.0f;
     }
 
+    // the state tail: x columns j0 .. nc-1+T-1; the past part first, the new inputs as they stream by
+    const uint st = d_offset + C*T*n_seqs + (s*C + c)*n_tail;
+    const uint j0 = nc - 1 + T - n_tail;
+    [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
+        if (k + 1 < nc && k >= j0) {
+            data_d[st + k - j0] = win[k];
+        }
+    }
+
+    const uint h = has_dyn != 0 ? c / ch_per_head : 0;
     for (uint t = 0; t < T; ++t) {
         const float xn = data_x[c_offset + s*c_nb2 + t*c_nb1 + c];
+        if (nc - 1 + t >= j0) {
+            data_d[st + nc - 1 + t - j0] = xn;
+        }
+        float tap[MAX_CONV];
+        const uint yb = y_offset + nc*(h + n_heads*(t + T*s));
+        [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
+            tap[k] = wv[k] + ((has_dyn != 0 && k < nc) ? data_y[yb + k] : 0.0f);
+        }
         float sum = 0.0f;
         [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
             if (k + 1 < nc) {
-                sum += win[k]*wv[k];
+                sum += win[k]*tap[k];
             }
         }
         [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
             if (k + 1 == nc) {
-                sum += xn*wv[k];
+                sum += xn*tap[k];
             }
         }
         // shift the window
@@ -65,12 +87,5 @@ void main() {
             o = o/(1.0f + exp(-o));
         }
         data_d[d_offset + (s*T + t)*C + c] = o;
-    }
-
-    const uint st = d_offset + C*T*n_seqs + (s*C + c)*(nc - 1);
-    [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
-        if (k + 1 < nc) {
-            data_d[st + k] = win[k];
-        }
     }
 }

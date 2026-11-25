@@ -4279,7 +4279,8 @@ ggml_tensor * llm_graph_context::build_conv_step(
         ggml_tensor * w,
               float   scale,
                bool   silu,
-             size_t   offs) const {
+             size_t   offs,
+        ggml_tensor * dyn) const {
     GGML_ASSERT(can_conv_step());
 
     const int64_t n_cols   = w->ne[0] - 1;
@@ -4287,17 +4288,50 @@ ggml_tensor * llm_graph_context::build_conv_step(
     const int64_t n_tokens = cur->ne[1];
     const int64_t n_seqs   = cur->ne[2];
 
-    ggml_tensor * r = ggml_conv_step(ctx0, past, cur, w, scale, silu);
+    // with rollback snapshots the step also returns the inputs before its last state, so that the Kw overlapping windows
+    // (the states after each of the last Kw tokens) are views of one tail, stored with one set_rows (as build_conv_state_store)
+    const int64_t K      = (int64_t) cparams.n_rs_seq + 1;
+    const int64_t Kw     = std::min(n_tokens, K);
+    const int64_t n_tail = n_cols + Kw - 1;
 
-    ggml_tensor * out   = ggml_view_3d(ctx0, r, channels, n_tokens, n_seqs,
+    ggml_tensor * r = ggml_conv_step_ext(ctx0, past, cur, w, dyn, scale, silu, (int) n_tail);
+
+    ggml_tensor * out = ggml_view_3d(ctx0, r, channels, n_tokens, n_seqs,
             ggml_row_size(r->type, channels), ggml_row_size(r->type, channels*n_tokens), 0);
-    ggml_tensor * state = ggml_view_2d(ctx0, r, n_cols*channels, n_seqs,
-            ggml_row_size(r->type, n_cols*channels), ggml_row_size(r->type, channels*n_tokens*n_seqs));
+    const size_t tail_offs = ggml_row_size(r->type, channels*n_tokens*n_seqs);
 
     const size_t row_size  = s->nb[1];
     const size_t cell_offs = inp->mctx->get_head()*row_size + offs;
-    ggml_tensor * cell = ggml_view_2d(ctx0, s, n_cols*channels, n_seqs, row_size, cell_offs);
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, cell));
+
+    if (cparams.n_rs_seq == 0) {
+        ggml_tensor * state = ggml_view_2d(ctx0, r, n_cols*channels, n_seqs, ggml_row_size(r->type, n_cols*channels), tail_offs);
+        ggml_tensor * cell  = ggml_view_2d(ctx0, s, n_cols*channels, n_seqs, row_size, cell_offs);
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, cell));
+        return out;
+    }
+
+    // [TAG_RECURRENT_ROLLBACK_SPLITS] slot order {Kw-1, ..., 0}: window w of the tail is rollback slot Kw - 1 - w
+    // (built once per graph: Kw is the same for every layer of a ubatch, and 3 tiny ops per conv add up)
+    if (!conv_step_slot_order || conv_step_slot_order->ne[0] != Kw) {
+        ggml_tensor * s_slot_rev = ggml_arange(ctx0, 0.0f, (float) K, 1.0f);
+        s_slot_rev = ggml_scale_bias(ctx0, s_slot_rev, -1.0f, (float) (K - 1));
+        s_slot_rev = ggml_cast(ctx0, s_slot_rev, GGML_TYPE_I32);
+        cb(s_slot_rev, "s_slot_rev", -1);
+        conv_step_slot_order = ggml_view_1d(ctx0, s_slot_rev, Kw, ggml_row_size(GGML_TYPE_I32, K - Kw));
+    }
+    ggml_tensor * slot_order = conv_step_slot_order;
+
+    ggml_tensor * windows = ggml_view_4d(ctx0, r,
+            n_cols, Kw, channels, n_seqs,
+            ggml_element_size(r), ggml_row_size(r->type, n_tail), ggml_row_size(r->type, n_tail*channels),
+            tail_offs);
+
+    ggml_tensor * slots = ggml_view_4d(ctx0, s,
+            n_cols, K, channels, n_seqs,
+            (size_t) inp->mctx->get_size()*row_size, ggml_row_size(s->type, n_cols), row_size,
+            cell_offs);
+
+    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, slots, windows, slot_order));
 
     return out;
 }
