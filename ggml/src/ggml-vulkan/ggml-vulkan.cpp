@@ -4096,6 +4096,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 4, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
     if (device->subgroup_arithmetic && device->subgroup_basic) {
         // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators
         const uint32_t dm_sg = (device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) ? 16 : 0;
@@ -8227,6 +8228,37 @@ void ggml_vk_depth_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
                    pc.c_offset | pc.q_offset | pc.s_offset | pc.d_offset) & 3) == 0;
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { c_buf, q_buf, s_buf, d_buf }, pc, { n_tokens, 1, 1 });
+}
+
+void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * past = dst->src[0];
+    const ggml_tensor * cur  = dst->src[1];
+    const ggml_tensor * w    = dst->src[2];
+
+    vk_pipeline pipeline = ctx->device->pipeline_conv_step_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, past, true);
+    const vk_subbuffer c_buf = ggml_vk_tensor_subbuffer(ctx, cur,  true);
+    const vk_subbuffer w_buf = ggml_vk_tensor_subbuffer(ctx, w,    true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,  true);
+
+    const uint32_t C      = (uint32_t) w->ne[1];
+    const uint32_t n_seqs = (uint32_t) cur->ne[2];
+
+    vk_op_conv_step_push_constants pc = {
+        C, (uint32_t) cur->ne[1], n_seqs, (uint32_t) w->ne[0],
+        ggml_vk_nb_elem(past, 1), ggml_vk_nb_elem(past, 2),
+        ggml_vk_nb_elem(cur, 1), ggml_vk_nb_elem(cur, 2),
+        ggml_vk_nb_elem(w, 1),
+        0, 0, 0, 0,
+        ggml_get_op_params_f32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
+    };
+    init_pushconst_tensor_offsets(ctx, pc, past, cur, w, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, c_buf, w_buf, d_buf }, pc, { C, n_seqs, 1 });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -13916,6 +13948,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_depth_mix(ctx, compute_ctx, node);
 
         break;
+    case GGML_OP_CONV_STEP:
+        ggml_vk_conv_step(ctx, compute_ctx, node);
+
+        break;
     case GGML_OP_MEAN:
         ggml_vk_mean(ctx, compute_ctx, src0, node);
 
@@ -16139,6 +16175,20 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         return false;
     };
 
+    // How far ahead to look for independent nodes to group between barriers. A wider window means fewer barriers, but on
+    // the B390 it measured slower for qwen3next/qwen35moe decode and for prefill; it helps the many small serial ops of
+    // inkling2 decode (graphs with a one-token DEPTH_MIX): tg +2.3% at 48. GGML_VK_GRAPH_LOOKAHEAD overrides.
+    int lookahead = 20;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        if (graph->nodes[i]->op == GGML_OP_DEPTH_MIX && ggml_nrows(graph->nodes[i]->src[0]) == 1) {
+            lookahead = 48;
+            break;
+        }
+    }
+    if (const char * e = getenv("GGML_VK_GRAPH_LOOKAHEAD")) {
+        lookahead = std::max(2, atoi(e));
+    }
+
     std::vector<ggml_tensor *> new_order;
     std::vector<bool> used(graph->n_nodes, false);
     std::set<ggml_tensor *> used_node_set;
@@ -16272,7 +16322,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // that we support (e.g. RMS_NORM + MUL).
         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
-        const int NUM_TO_CHECK = 20;
+        const int NUM_TO_CHECK = lookahead;
         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
             if (used[j]) {
                 continue;
@@ -17212,6 +17262,9 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 return false;
             }
+        case GGML_OP_CONV_STEP:
+            // conv_step.comp: at most 8 taps, f32
+            return op->src[2]->ne[0] <= 8 && op->type == GGML_TYPE_F32;
         case GGML_OP_DEPTH_MIX:
             {
                 // depth_mix.comp: at most 8 states and 4 queries, f32

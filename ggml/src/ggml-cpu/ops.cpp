@@ -2977,6 +2977,56 @@ void ggml_compute_forward_depth_mix(
     }
 }
 
+// ggml_compute_forward_conv_step: out = act(scale * ssm_conv([past | cur^T], w)), state = last n_conv-1 inputs
+
+void ggml_compute_forward_conv_step(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * past = dst->src[0];
+    const ggml_tensor * cur  = dst->src[1];
+    const ggml_tensor * w    = dst->src[2];
+
+    const float scale = ggml_get_op_params_f32(dst, 0);
+    const bool  silu  = ggml_get_op_params_i32(dst, 1) != 0;
+
+    const int64_t nc     = w->ne[0];
+    const int64_t C      = w->ne[1];
+    const int64_t T      = cur->ne[1];
+    const int64_t n_seqs = cur->ne[2];
+
+    float * out   = (float *) dst->data;
+    float * state = out + C*T*n_seqs;
+
+    std::vector<float> x(nc - 1 + T);
+
+    for (int64_t ir = params->ith; ir < C*n_seqs; ir += params->nth) {
+        const int64_t c = ir % C;
+        const int64_t s = ir / C;
+        for (int64_t k = 0; k < nc - 1; ++k) {
+            x[k] = *(const float *) ((const char *) past->data + k*past->nb[0] + c*past->nb[1] + s*past->nb[2]);
+        }
+        for (int64_t t = 0; t < T; ++t) {
+            x[nc - 1 + t] = *(const float *) ((const char *) cur->data + c*cur->nb[0] + t*cur->nb[1] + s*cur->nb[2]);
+        }
+        const float * wc = (const float *) ((const char *) w->data + c*w->nb[1]);
+        for (int64_t t = 0; t < T; ++t) {
+            float sum = 0.0f;
+            for (int64_t k = 0; k < nc; ++k) {
+                sum += x[t + k]*wc[k];
+            }
+            float o = sum*scale;
+            if (silu) {
+                o = o/(1.0f + expf(-o));
+            }
+            out[(s*T + t)*C + c] = o;
+        }
+        for (int64_t k = 0; k < nc - 1; ++k) {
+            state[(s*C + c)*(nc - 1) + k] = x[T + k];
+        }
+    }
+}
+
 // ggml_compute_forward_sigmoid_back
 
 static void ggml_compute_forward_sigmoid_back_f32(

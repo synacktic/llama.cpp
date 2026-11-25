@@ -4271,6 +4271,37 @@ ggml_tensor * llm_graph_context::build_rs(
                     get_state_rows);
 }
 
+ggml_tensor * llm_graph_context::build_conv_step(
+        llm_graph_input_rs * inp,
+        ggml_tensor * s,
+        ggml_tensor * past,
+        ggml_tensor * cur,
+        ggml_tensor * w,
+              float   scale,
+               bool   silu,
+             size_t   offs) const {
+    GGML_ASSERT(can_conv_step());
+
+    const int64_t n_cols   = w->ne[0] - 1;
+    const int64_t channels = w->ne[1];
+    const int64_t n_tokens = cur->ne[1];
+    const int64_t n_seqs   = cur->ne[2];
+
+    ggml_tensor * r = ggml_conv_step(ctx0, past, cur, w, scale, silu);
+
+    ggml_tensor * out   = ggml_view_3d(ctx0, r, channels, n_tokens, n_seqs,
+            ggml_row_size(r->type, channels), ggml_row_size(r->type, channels*n_tokens), 0);
+    ggml_tensor * state = ggml_view_2d(ctx0, r, n_cols*channels, n_seqs,
+            ggml_row_size(r->type, n_cols*channels), ggml_row_size(r->type, channels*n_tokens*n_seqs));
+
+    const size_t row_size  = s->nb[1];
+    const size_t cell_offs = inp->mctx->get_head()*row_size + offs;
+    ggml_tensor * cell = ggml_view_2d(ctx0, s, n_cols*channels, n_seqs, row_size, cell_offs);
+    ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, cell));
+
+    return out;
+}
+
 void llm_graph_context::build_conv_state_store(
         llm_graph_input_rs * inp,
         ggml_tensor * s,

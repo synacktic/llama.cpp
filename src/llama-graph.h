@@ -1526,6 +1526,20 @@ struct llm_graph_context {
                 int64_t   n_cols,
                  size_t   offs) const;
 
+    // the fused conv step: act(scale * ssm_conv([past | cur^T], w)) and the store of the new history at byte offset offs
+    // of each row of s, as build_conv_state_store does; only without rollback slots (can_conv_step())
+    // past [n_conv-1, C, n_seqs], cur [C, n_seq_tokens, n_seqs], w [n_conv, C] -> [C, n_seq_tokens, n_seqs]
+    bool can_conv_step() const { return cparams.n_rs_seq == 0 && !cparams.rs_replay; }
+    ggml_tensor * build_conv_step(
+            llm_graph_input_rs * inp,
+            ggml_tensor * s,
+            ggml_tensor * past,
+            ggml_tensor * cur,
+            ggml_tensor * w,
+                  float   scale,
+                   bool   silu,
+                 size_t   offs) const;
+
     ggml_tensor * build_rwkv_token_shift_load(
         llm_graph_input_rs * inp,
         const llama_ubatch & ubatch,

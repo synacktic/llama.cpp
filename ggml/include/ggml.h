@@ -436,6 +436,7 @@ extern "C" {
         GGML_OP_SIGMOID_BACK,
 
         GGML_OP_DEPTH_MIX,
+        GGML_OP_CONV_STEP,
 
         GGML_OP_COUNT,
     };
@@ -1225,6 +1226,18 @@ extern "C" {
             struct ggml_tensor  * query,
             float                 eps,
             float                 scale);
+
+    // one causal short-convolution step with its state: ssm_conv over x = [past | cur^T] in one op.
+    // past [n_conv-1, C, n_seqs] (row-strided views are fine), cur [C, n_seq_tokens, n_seqs], w [n_conv, C].
+    // Result, 1-D: out [C, n_seq_tokens, n_seqs] = act(scale * conv(x, w)) (act = silu or identity), then the new state
+    // [n_conv-1, C, n_seqs] = the last n_conv-1 columns of x.
+    GGML_API struct ggml_tensor * ggml_conv_step(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * past,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * w,
+            float                 scale,
+            bool                  silu);
 
     // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
     GGML_API struct ggml_tensor * ggml_situ_split(

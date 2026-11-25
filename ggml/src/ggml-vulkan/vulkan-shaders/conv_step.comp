@@ -1,0 +1,76 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// One causal short-convolution step with its state, one invocation per (channel, sequence):
+//   x = [past[0..n_conv-1) | cur[0..T)], out[t] = act(scale * sum_k x[t + k]*w[k]), state = x[T..T + n_conv-1)
+// out [C, T, n_seqs] then the new state [n_conv-1, C, n_seqs], both in dst. n_conv <= MAX_CONV (checked in supports_op).
+
+#define MAX_CONV 8
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint C; uint T; uint n_seqs; uint nc;
+    uint p_nb1; uint p_nb2;
+    uint c_nb1; uint c_nb2;
+    uint w_nb1;
+    uint p_offset; uint c_offset; uint w_offset; uint d_offset;
+    float scale; uint silu;
+};
+
+layout(binding = 0, std430) readonly buffer P { float data_p[]; };
+layout(binding = 1, std430) readonly buffer X { float data_x[]; };
+layout(binding = 2, std430) readonly buffer W { float data_w[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint s = gl_GlobalInvocationID.y;
+    if (c >= C) {
+        return;
+    }
+
+    float win[MAX_CONV];   // the last nc-1 inputs
+    float wv[MAX_CONV];
+    [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
+        win[k] = (k + 1 < nc) ? data_p[p_offset + s*p_nb2 + c*p_nb1 + k] : 0.0f;
+        wv[k]  = (k < nc)     ? data_w[w_offset + c*w_nb1 + k]           : 0.0f;
+    }
+
+    for (uint t = 0; t < T; ++t) {
+        const float xn = data_x[c_offset + s*c_nb2 + t*c_nb1 + c];
+        float sum = 0.0f;
+        [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
+            if (k + 1 < nc) {
+                sum += win[k]*wv[k];
+            }
+        }
+        [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
+            if (k + 1 == nc) {
+                sum += xn*wv[k];
+            }
+        }
+        // shift the window
+        [[unroll]] for (uint k = 0; k + 1 < MAX_CONV; ++k) {
+            if (k + 2 < nc) {
+                win[k] = win[k + 1];
+            } else if (k + 2 == nc) {
+                win[k] = xn;
+            }
+        }
+        float o = sum*scale;
+        if (silu != 0) {
+            o = o/(1.0f + exp(-o));
+        }
+        data_d[d_offset + (s*T + t)*C + c] = o;
+    }
+
+    const uint st = d_offset + C*T*n_seqs + (s*C + c)*(nc - 1);
+    [[unroll]] for (uint k = 0; k < MAX_CONV; ++k) {
+        if (k + 1 < nc) {
+            data_d[st + k] = win[k];
+        }
+    }
+}

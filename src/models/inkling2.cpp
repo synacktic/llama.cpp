@@ -271,6 +271,24 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
+    // folded weights, one token: one fused conv step (conv + history store). Measured on the B390: decode +1.4% (inkling),
+    // prefill slower (the step walks the tokens serially) and no gain for the qwen3next/qwen35moe convolutions.
+    if (folded() && can_conv_step() && n_tokens == 1) {
+        ggml_tensor * taps  = weight;
+        float         scale = 1.0f;
+        if (dynamic) {
+            const int64_t n_heads = dynamic->ne[0]/n_conv;
+            taps = ggml_add(ctx0,
+                    ggml_reshape_3d(ctx0, weight, n_conv, n_channels/n_heads, n_heads),
+                    ggml_reshape_3d(ctx0, dynamic, n_conv, 1, n_heads));
+            taps  = ggml_reshape_2d(ctx0, taps, n_conv, n_channels);
+            scale = 1.0f/sqrtf(2*n_conv + 1);
+        }
+        ggml_tensor * out = build_conv_step(inp, state, past, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs),
+                taps, scale, false, offset*(n_conv - 1)*ggml_element_size(state));
+        return ggml_reshape_2d(ctx0, out, n_channels, n_tokens);
+    }
+
     ggml_tensor * x = ggml_transpose(ctx0, ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs));
     x = ggml_concat(ctx0, past, x, 0);
 
@@ -354,6 +372,9 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
 
         ggml_tensor * y0 = ggml_view_2d(ctx0, y, n_embd, n_tokens, y->nb[1], 0);
         ggml_tensor * y1 = ggml_view_2d(ctx0, y, n_embd, n_tokens, y->nb[1], n_embd*ggml_element_size(y));
+        // the views go into the graph first, so the two adds are adjacent nodes and fuse into one MULTI_ADD
+        ggml_build_forward_expand(gf, y0);
+        ggml_build_forward_expand(gf, y1);
         return ggml_add(ctx0, ggml_add(ctx0, cur, y0), y1);
     }
 

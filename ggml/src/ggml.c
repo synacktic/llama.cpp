@@ -1120,9 +1120,10 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 
     "DEPTH_MIX",
+    "CONV_STEP",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1239,9 +1240,10 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 
     "depth_mix(s,x,q)",
+    "conv_step(p,x,w)",
 };
 
-static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
+static_assert(GGML_OP_COUNT == 103, "GGML_OP_COUNT != 103");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -3177,6 +3179,37 @@ struct ggml_tensor * ggml_depth_mix(
     result->src[0] = cur;
     result->src[1] = query;
     result->src[2] = stack;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_conv_step(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * past,
+        struct ggml_tensor  * cur,
+        struct ggml_tensor  * w,
+        float                 scale,
+        bool                  silu) {
+    const int64_t n_conv = w->ne[0];
+    const int64_t C      = w->ne[1];
+    const int64_t T      = cur->ne[1];
+    const int64_t n_seqs = cur->ne[2];
+
+    GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
+    GGML_ASSERT(n_conv >= 2 && ggml_is_contiguous(w));
+    GGML_ASSERT(past->ne[0] == n_conv - 1 && past->ne[1] == C && past->ne[2] == n_seqs && past->nb[0] == sizeof(float));
+    GGML_ASSERT(cur->ne[0] == C && cur->nb[0] == sizeof(float) && cur->ne[3] == 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, C*T*n_seqs + (n_conv - 1)*C*n_seqs);
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, silu ? 1 : 0);
+    ggml_set_op_params_i32(result, 2, (int32_t) T);
+
+    result->op     = GGML_OP_CONV_STEP;
+    result->src[0] = past;
+    result->src[1] = cur;
+    result->src[2] = w;
 
     return result;
 }

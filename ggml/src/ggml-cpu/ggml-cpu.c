@@ -1913,6 +1913,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 ggml_compute_forward_depth_mix(params, tensor);
             } break;
+        case GGML_OP_CONV_STEP:
+            {
+                ggml_compute_forward_conv_step(params, tensor);
+            } break;
         case GGML_OP_NORM:
             {
                 ggml_compute_forward_norm(params, tensor);
@@ -2424,6 +2428,7 @@ static int ggml_get_n_tasks(struct ggml_tensor * node, int n_threads) {
         case GGML_OP_SILU_BACK:
         case GGML_OP_SIGMOID_BACK:
         case GGML_OP_DEPTH_MIX:
+        case GGML_OP_CONV_STEP:
         case GGML_OP_MUL:
         case GGML_OP_DIV:
         case GGML_OP_NORM:
