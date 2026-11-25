@@ -3027,7 +3027,7 @@ void ggml_compute_forward_conv_step(
     }
 }
 
-// ggml_compute_forward_rel_mask: dst[kv, 0, h] = table[h, rel_pos[kv]] + mask[kv]
+// ggml_compute_forward_rel_mask: dst[kv, t, h] = table[h, rel_pos[kv, t], t] - sinks[h, t] + mask[kv, t]
 
 void ggml_compute_forward_rel_mask(
         const ggml_compute_params * params,
@@ -3036,22 +3036,28 @@ void ggml_compute_forward_rel_mask(
     const ggml_tensor * table   = dst->src[0];
     const ggml_tensor * rel_pos = dst->src[1];
     const ggml_tensor * mask    = dst->src[2];
+    const ggml_tensor * sinks   = dst->src[3];
 
     const int64_t n_head = table->ne[0];
     const int64_t n_kv   = rel_pos->ne[0];
+    const int64_t T      = table->ne[2];
 
-    const float   * t = (const float *) table->data;
     const int32_t * p = (const int32_t *) rel_pos->data;
 
-    for (int64_t h = params->ith; h < n_head; h += params->nth) {
+    for (int64_t ir = params->ith; ir < n_head*T; ir += params->nth) {
+        const int64_t h = ir % n_head;
+        const int64_t t = ir / n_head;
+        const float s = sinks ? ((const float *) sinks->data)[h + t*n_head] : 0.0f;
         for (int64_t kv = 0; kv < n_kv; ++kv) {
-            const float m = mask->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mask->data)[kv])
-                                                        : ((const float *) mask->data)[kv];
-            const float v = t[h + (int64_t) p[kv]*n_head] + m;
+            const int64_t i = kv + t*n_kv;
+            const float m = mask->type == GGML_TYPE_F16 ? GGML_CPU_FP16_TO_FP32(((const ggml_fp16_t *) mask->data)[i])
+                                                        : ((const float *) mask->data)[i];
+            const float b = *(const float *) ((const char *) table->data + h*table->nb[0] + (int64_t) p[i]*table->nb[1] + t*table->nb[2]);
+            const float v = b - s + m;
             if (dst->type == GGML_TYPE_F16) {
-                ((ggml_fp16_t *) dst->data)[kv + h*n_kv] = GGML_CPU_FP32_TO_FP16(v);
+                ((ggml_fp16_t *) dst->data)[i + h*n_kv*T] = GGML_CPU_FP32_TO_FP16(v);
             } else {
-                ((float *) dst->data)[kv + h*n_kv] = v;
+                ((float *) dst->data)[i + h*n_kv*T] = v;
             }
         }
     }

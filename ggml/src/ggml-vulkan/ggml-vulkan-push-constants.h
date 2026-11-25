@@ -274,8 +274,9 @@ struct vk_op_conv_step_push_constants {
 };
 
 struct vk_op_rel_mask_push_constants {
-    uint32_t n_kv; uint32_t n_head;
-    uint32_t t_offset; uint32_t p_offset; uint32_t m_offset; uint32_t d_offset;
+    uint32_t n_kv; uint32_t T; uint32_t n_head; uint32_t has_sinks;
+    uint32_t t_nb0; uint32_t t_nb1; uint32_t t_nb2;
+    uint32_t t_offset; uint32_t p_offset; uint32_t m_offset; uint32_t s_offset; uint32_t d_offset;
 };
 
 struct vk_op_top_k_mask_push_constants {
@@ -1120,6 +1121,7 @@ template <> inline void init_pushconst_tensor_offsets(ggml_backend_vk_context * 
     p.t_offset = get_misalign_bytes(ctx, src0) / ggml_type_size(src0->type);
     p.p_offset = get_misalign_bytes(ctx, src1) / ggml_type_size(src1->type);
     p.m_offset = get_misalign_bytes(ctx, src2) / ggml_type_size(src2->type);
+    p.s_offset = src3 ? get_misalign_bytes(ctx, src3) / ggml_type_size(src3->type) : 0;
     p.d_offset = get_misalign_bytes(ctx, dst)  / ggml_type_size(dst->type);
 }
 

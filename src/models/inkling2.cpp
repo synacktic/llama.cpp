@@ -553,6 +553,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         cb(Rcur, "Rcur", il);
 
         ggml_tensor * rel_pos = is_swa ? inp->self_rel_pos_swa : inp->self_rel_pos;
+        const int64_t n_stream = (is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw)->ne[3];
         const int64_t n_kv    = rel_pos->ne[0];
 
         ggml_tensor * sinks = Sraw ? Sraw : build_lora_mm(layer.attn_sink_proj, inputs[0]);
@@ -566,13 +567,30 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
             // gather + mask add + convert in one op: [n_kv, 1, n_head] in the attention's mask type
             const auto & mask_in = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw; // [n_kv, 1, 1, 1]
-            ggml_tensor * kq_mask = ggml_rel_mask(ctx0, table, rel_pos, mask_in,
+            ggml_tensor * kq_mask = ggml_rel_mask(ctx0, table, rel_pos, mask_in, nullptr,
                     cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
             cb(kq_mask, "kq_mask_rel_pos", il);
 
             cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
                     Qcur, Kcur, Vcur, kq_mask, ggml_reshape_1d(ctx0, sinks, n_head),
+                    hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head), il, true);
+        } else if (n_stream == 1) {
+            // a batch: the bias of every token gathered, its sink subtracted and the mask added in one op, written in
+            // the attention's mask type (was get_rows -> cont -> add -> cast over [n_kv, n_tokens, n_head] in f32)
+            ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur);                                    // [n_rel, n_head, T]
+            const auto & mask_in = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;  // [n_kv, T, 1, 1]
+            ggml_tensor * kq_mask = ggml_rel_mask(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3), rel_pos, mask_in,
+                    ggml_reshape_2d(ctx0, sinks, n_head, n_tokens), cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
+            cb(kq_mask, "kq_mask_rel_pos", il);
+
+            ggml_tensor *& zero = zero_sinks[n_head];
+            if (!zero) {
+                zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
+            }
+            cur = build_attn(inp,
+                    nullptr, nullptr, nullptr,
+                    Qcur, Kcur, Vcur, kq_mask, zero,
                     hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head), il, true);
         } else {
             ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur);

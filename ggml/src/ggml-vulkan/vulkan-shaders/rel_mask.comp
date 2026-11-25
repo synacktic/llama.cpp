@@ -2,29 +2,37 @@
 
 #extension GL_EXT_shader_16bit_storage : require
 
-// per-head attention mask from a relative-position bias table, one query token:
-//   dst[kv, 0, h] = table[h, rel_pos[kv]] + mask[kv]   (gather, add and convert in one pass)
+// per-head attention mask from a relative-position bias table:
+//   dst[kv, t, h] = table[h, rel_pos[kv, t], t] - sinks[h, t] + mask[kv, t]   (gather, add and convert in one pass)
+// one invocation per (kv, t), looping over the heads: positions and mask are read once, every write is coalesced
 
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter
 {
-    uint n_kv; uint n_head;
-    uint t_offset; uint p_offset; uint m_offset; uint d_offset;
+    uint n_kv; uint T; uint n_head; uint has_sinks;
+    uint t_nb0; uint t_nb1; uint t_nb2;
+    uint t_offset; uint p_offset; uint m_offset; uint s_offset; uint d_offset;
 };
 
-layout(binding = 0, std430) readonly buffer T { float data_t[]; };
+layout(binding = 0, std430) readonly buffer TB { float data_t[]; };
 layout(binding = 1, std430) readonly buffer P { int data_p[]; };
 layout(binding = 2, std430) readonly buffer M { MASK_TYPE data_m[]; };
-layout(binding = 3, std430) writeonly buffer D { OUT_TYPE data_d[]; };
+layout(binding = 3, std430) readonly buffer S { float data_s[]; };
+layout(binding = 4, std430) writeonly buffer D { OUT_TYPE data_d[]; };
 
 void main() {
     const uint kv = gl_GlobalInvocationID.x;
-    const uint h  = gl_GlobalInvocationID.y;
+    const uint t  = gl_GlobalInvocationID.y;
     if (kv >= n_kv) {
         return;
     }
-    const uint r = uint(data_p[p_offset + kv]);
-    const float v = data_t[t_offset + h + r*n_head] + float(data_m[m_offset + kv]);
-    data_d[d_offset + kv + h*n_kv] = OUT_TYPE(v);
+    const uint i = kv + t*n_kv;
+    const uint r = uint(data_p[p_offset + i]);
+    const float m = float(data_m[m_offset + i]);
+    const uint tb = t_offset + r*t_nb1 + t*t_nb2;
+    for (uint h = 0; h < n_head; ++h) {
+        const float s = has_sinks != 0 ? data_s[s_offset + h + t*n_head] : 0.0f;
+        data_d[d_offset + i + h*n_kv*T] = OUT_TYPE(data_t[tb + h*t_nb0] - s + m);
+    }
 }

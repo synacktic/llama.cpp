@@ -2405,25 +2405,34 @@ struct test_glu_split : public test_case {
 
 // GGML_OP_REL_MASK (per-head mask from a relative-position bias table)
 struct test_rel_mask : public test_case {
-    const int64_t n_head, n_rel, n_kv;
+    const int64_t n_head, n_rel, n_kv, T;
     const ggml_type mask_type, out_type;
+    const bool sinks; // also the transposed table layout of a batch
 
     std::string vars() override {
-        return VARS_TO_STR5(n_head, n_rel, n_kv, mask_type, out_type);
+        return VARS_TO_STR7(n_head, n_rel, n_kv, T, mask_type, out_type, sinks);
     }
 
     test_rel_mask(int64_t n_head = 24, int64_t n_rel = 1025, int64_t n_kv = 4096,
-                  ggml_type mask_type = GGML_TYPE_F16, ggml_type out_type = GGML_TYPE_F16)
-        : n_head(n_head), n_rel(n_rel), n_kv(n_kv), mask_type(mask_type), out_type(out_type) {}
+                  ggml_type mask_type = GGML_TYPE_F16, ggml_type out_type = GGML_TYPE_F16, int64_t T = 1, bool sinks = false)
+        : n_head(n_head), n_rel(n_rel), n_kv(n_kv), T(T), mask_type(mask_type), out_type(out_type), sinks(sinks) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        ggml_tensor * table   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, n_rel);
-        ggml_tensor * rel_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, 1);
-        ggml_tensor * mask    = ggml_new_tensor_4d(ctx, mask_type, n_kv, 1, 1, 1);
-        ggml_set_name(table, "table");
+        ggml_tensor * table;
+        if (sinks) {
+            table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_rel, n_head, T);
+            ggml_set_name(table, "table");
+            table = ggml_permute(ctx, table, 1, 0, 2, 3);
+        } else {
+            table = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_head, n_rel, T);
+            ggml_set_name(table, "table");
+        }
+        ggml_tensor * rel_pos = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_kv, T);
+        ggml_tensor * mask    = ggml_new_tensor_4d(ctx, mask_type, n_kv, T, 1, 1);
+        ggml_tensor * s       = sinks ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_head, T) : nullptr;
         ggml_set_name(rel_pos, "rel_pos");
         ggml_set_name(mask, "mask");
-        ggml_tensor * out = ggml_rel_mask(ctx, table, rel_pos, mask, out_type);
+        ggml_tensor * out = ggml_rel_mask(ctx, table, rel_pos, mask, s, out_type);
         ggml_set_name(out, "out");
         return out;
     }
@@ -12363,6 +12372,8 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         for (ggml_type ot : {GGML_TYPE_F16, GGML_TYPE_F32}) {
             test_cases.emplace_back(new test_rel_mask(24, 1025, 4096, mt, ot));
             test_cases.emplace_back(new test_rel_mask(24, 1025, 1000, mt, ot));
+            test_cases.emplace_back(new test_rel_mask(24, 1025, 700, mt, ot, 5, true));
+            test_cases.emplace_back(new test_rel_mask(24, 1025, 2048, mt, ot, 32, true));
         }
     }
 

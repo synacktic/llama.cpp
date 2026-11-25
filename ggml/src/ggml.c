@@ -3221,21 +3221,25 @@ struct ggml_tensor * ggml_rel_mask(
         struct ggml_tensor  * table,
         struct ggml_tensor  * rel_pos,
         struct ggml_tensor  * mask,
+        struct ggml_tensor  * sinks,
         enum ggml_type        type) {
     const int64_t n_head = table->ne[0];
     const int64_t n_kv   = rel_pos->ne[0];
+    const int64_t T      = table->ne[2];
 
-    GGML_ASSERT(table->type == GGML_TYPE_F32 && ggml_is_contiguous(table));
-    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && ggml_nelements(rel_pos) == n_kv);
-    GGML_ASSERT((mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32) && ggml_nelements(mask) == n_kv && ggml_is_contiguous(mask));
+    GGML_ASSERT(table->type == GGML_TYPE_F32 && table->nb[0] % sizeof(float) == 0 && table->ne[3] == 1);
+    GGML_ASSERT(rel_pos->type == GGML_TYPE_I32 && ggml_is_contiguous(rel_pos) && ggml_nelements(rel_pos) == n_kv*T);
+    GGML_ASSERT((mask->type == GGML_TYPE_F16 || mask->type == GGML_TYPE_F32) && ggml_nelements(mask) == n_kv*T && ggml_is_contiguous(mask));
+    GGML_ASSERT(!sinks || (sinks->type == GGML_TYPE_F32 && ggml_is_contiguous(sinks) && ggml_nelements(sinks) == n_head*T));
     GGML_ASSERT(type == GGML_TYPE_F16 || type == GGML_TYPE_F32);
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, type, n_kv, 1, n_head);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, type, n_kv, T, n_head);
 
     result->op     = GGML_OP_REL_MASK;
     result->src[0] = table;
     result->src[1] = rel_pos;
     result->src[2] = mask;
+    result->src[3] = sinks;
 
     return result;
 }

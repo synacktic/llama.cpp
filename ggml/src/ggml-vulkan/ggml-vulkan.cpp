@@ -1436,8 +1436,9 @@ vk_fa_tuning_params get_fa_tuning_params(const vk_device& device, uint32_t hsk, 
         }
     }
 
-    // scalar is faster than coopmat when N==1
-    if (n_rows == 1 && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
+    // scalar is faster than coopmat when N==1 (top3-hillclimb: GGML_VK_FA_N1_COOPMAT keeps coopmat for N==1, to measure)
+    static const bool n1_coopmat = getenv("GGML_VK_FA_N1_COOPMAT") != nullptr;
+    if (n_rows == 1 && !n1_coopmat && (path == FA_COOPMAT1 || path == FA_COOPMAT2)) {
         path = FA_SCALAR;
     }
 
@@ -4103,10 +4104,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][1], "rel_mask_mf16_of16", rel_mask_mf16_of16_len, rel_mask_mf16_of16_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][0], "rel_mask_mf16_of32", rel_mask_mf16_of32_len, rel_mask_mf16_of32_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][1], "rel_mask_mf32_of16", rel_mask_mf32_of16_len, rel_mask_mf32_of16_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][0], "rel_mask_mf32_of32", rel_mask_mf32_of32_len, rel_mask_mf32_of32_data, "main", 4, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][1], "rel_mask_mf16_of16", rel_mask_mf16_of16_len, rel_mask_mf16_of16_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[1][0], "rel_mask_mf16_of32", rel_mask_mf16_of32_len, rel_mask_mf16_of32_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][1], "rel_mask_mf32_of16", rel_mask_mf32_of16_len, rel_mask_mf32_of16_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][0], "rel_mask_mf32_of32", rel_mask_mf32_of32_len, rel_mask_mf32_of32_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 4, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
     if (device->subgroup_arithmetic && device->subgroup_basic) {
         // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators
@@ -8245,6 +8246,7 @@ void ggml_vk_rel_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     const ggml_tensor * table   = dst->src[0];
     const ggml_tensor * rel_pos = dst->src[1];
     const ggml_tensor * mask    = dst->src[2];
+    const ggml_tensor * sinks   = dst->src[3];
 
     vk_pipeline pipeline = ctx->device->pipeline_rel_mask[mask->type == GGML_TYPE_F16][dst->type == GGML_TYPE_F16];
     GGML_ASSERT(pipeline != nullptr);
@@ -8254,15 +8256,21 @@ void ggml_vk_rel_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_te
     const vk_subbuffer t_buf = ggml_vk_tensor_subbuffer(ctx, table,   true);
     const vk_subbuffer p_buf = ggml_vk_tensor_subbuffer(ctx, rel_pos, true);
     const vk_subbuffer m_buf = ggml_vk_tensor_subbuffer(ctx, mask,    true);
+    const vk_subbuffer s_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks, true) : t_buf;
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,     true);
 
     const uint32_t n_kv   = (uint32_t) rel_pos->ne[0];
+    const uint32_t T      = (uint32_t) table->ne[2];
     const uint32_t n_head = (uint32_t) table->ne[0];
 
-    vk_op_rel_mask_push_constants pc = { n_kv, n_head, 0, 0, 0, 0 };
-    init_pushconst_tensor_offsets(ctx, pc, table, rel_pos, mask, nullptr, dst);
+    vk_op_rel_mask_push_constants pc = {
+        n_kv, T, n_head, sinks ? 1u : 0u,
+        ggml_vk_nb_elem(table, 0), ggml_vk_nb_elem(table, 1), ggml_vk_nb_elem(table, 2),
+        0, 0, 0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, table, rel_pos, mask, sinks, dst);
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { t_buf, p_buf, m_buf, d_buf }, pc, { n_kv, n_head, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { t_buf, p_buf, m_buf, s_buf, d_buf }, pc, { n_kv, T, 1 });
 }
 
 void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -9198,7 +9206,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     uint32_t workgroups_y = (uint32_t)neq2;
     uint32_t workgroups_z = (uint32_t)neq3;
 
-    const bool f32acc = !ctx->device->fp16 || !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst)) || k->type == GGML_TYPE_BF16;
+    // top3-hillclimb: GGML_VK_FA_F16ACC ignores a requested F32 accumulation (to measure)
+    static const bool force_f16acc = getenv("GGML_VK_FA_F16ACC") != nullptr;
+    const bool f32acc = !ctx->device->fp16 || (!force_f16acc && !ggml_vk_prec_allows_f16acc(ggml_prec_get_acc(dst))) || k->type == GGML_TYPE_BF16;
 
     // dequant K/V once into an f16 scratch, reordered KV layout so FA can read without a stride
     auto is_dense_kv_cache = [](const ggml_tensor * t) {
