@@ -2403,6 +2403,44 @@ struct test_glu_split : public test_case {
     }
 };
 
+// GGML_OP_DEPTH_MIX (inkling2 attention over depth)
+struct test_depth_mix : public test_case {
+    const int64_t n;
+    const int64_t k;  // stacked states (0: none)
+    const int64_t nq;
+    const int64_t n_tokens;
+
+    std::string vars() override {
+        return VARS_TO_STR4(n, k, nq, n_tokens);
+    }
+
+    test_depth_mix(int64_t n = 2304, int64_t k = 4, int64_t nq = 1, int64_t n_tokens = 1)
+        : n(n), k(k), nq(nq), n_tokens(n_tokens) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * stack = nullptr;
+        if (k > 0) {
+            stack = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, k, n_tokens);
+            ggml_set_name(stack, "stack");
+        }
+        ggml_tensor * cur   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, n_tokens);
+        ggml_tensor * query = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n, nq);
+        ggml_set_name(cur, "cur");
+        ggml_set_name(query, "query");
+
+        ggml_tensor * out = ggml_depth_mix(ctx, stack, cur, query, 1e-6f, 1.0f/sqrtf((float) n));
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            // states of norm ~sqrt(n) and queries of a few units, as in the model: scores of a few units
+            init_tensor_uniform(t, -2.0f, 2.0f);
+        }
+    }
+};
+
 // GGML_OP_GLU (SITU, split): beta*tanh(a/beta)*sigmoid(a) * lb*tanh(b/lb)
 struct test_situ : public test_case {
     const ggml_type type;
@@ -12239,6 +12277,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
                     test_cases.emplace_back(new test_swiglu_oai(type, { 128, 2, 2, 2 }, v, alpha, limit));
                 }
             }
+        }
+    }
+
+    for (int64_t k : {0, 1, 4, 7}) {
+        for (int64_t nq : {1, 3, 4}) {
+            test_cases.emplace_back(new test_depth_mix(2304, k, nq, 1));
+            test_cases.emplace_back(new test_depth_mix(256, k, nq, 7));
+            test_cases.emplace_back(new test_depth_mix(255, k, nq, 3)); // scalar path
         }
     }
 

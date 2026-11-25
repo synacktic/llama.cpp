@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cfloat>
 #include <cmath>
+#include <vector>
 
 // ggml_compute_forward_dup
 
@@ -2898,6 +2899,83 @@ void ggml_compute_forward_silu_back(
     }
 }
 
+
+// ggml_compute_forward_depth_mix
+// states = [stack; rms_norm(cur)], w = softmax(scale * states^T query) over the states, dst = states w; one token per thread
+
+void ggml_compute_forward_depth_mix(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * cur   = dst->src[0];
+    const ggml_tensor * query = dst->src[1];
+    const ggml_tensor * stack = dst->src[2];
+
+    const float eps   = ggml_get_op_params_f32(dst, 0);
+    const float scale = ggml_get_op_params_f32(dst, 1);
+
+    const int64_t n  = cur->ne[0];
+    const int64_t T  = ggml_nrows(cur);
+    const int64_t nq = query->ne[1];
+    const int64_t k  = stack ? stack->ne[1] : 0;
+    const int64_t ns = k + 1;
+
+    std::vector<float> nc(n);
+    std::vector<float> w(ns*nq);
+
+    for (int64_t t = params->ith; t < T; t += params->nth) {
+        const float * c = (const float *) ((const char *) cur->data + t*cur->nb[1]);
+
+        ggml_float ss = 0.0;
+        for (int64_t e = 0; e < n; ++e) {
+            ss += (ggml_float) (c[e]*c[e]);
+        }
+        const float r = 1.0f/sqrtf((float) (ss/n) + eps);
+        for (int64_t e = 0; e < n; ++e) {
+            nc[e] = c[e]*r;
+        }
+
+        auto state = [&](int64_t j) -> const float * {
+            return j < k ? (const float *) ((const char *) stack->data + j*stack->nb[1] + t*stack->nb[2]) : nc.data();
+        };
+
+        for (int64_t q = 0; q < nq; ++q) {
+            const float * qv = (const float *) ((const char *) query->data + q*query->nb[1]);
+            float m = -INFINITY;
+            for (int64_t j = 0; j < ns; ++j) {
+                const float * s = state(j);
+                ggml_float d = 0.0;
+                for (int64_t e = 0; e < n; ++e) {
+                    d += (ggml_float) (s[e]*qv[e]);
+                }
+                w[j*nq + q] = scale*(float) d;
+                m = std::max(m, w[j*nq + q]);
+            }
+            float sum = 0.0f;
+            for (int64_t j = 0; j < ns; ++j) {
+                w[j*nq + q] = expf(w[j*nq + q] - m);
+                sum += w[j*nq + q];
+            }
+            for (int64_t j = 0; j < ns; ++j) {
+                w[j*nq + q] /= sum;
+            }
+        }
+
+        for (int64_t q = 0; q < nq; ++q) {
+            float * d = (float *) ((char *) dst->data + q*dst->nb[1] + t*dst->nb[2]);
+            for (int64_t e = 0; e < n; ++e) {
+                d[e] = 0.0f;
+            }
+            for (int64_t j = 0; j < ns; ++j) {
+                const float * s = state(j);
+                const float  wj = w[j*nq + q];
+                for (int64_t e = 0; e < n; ++e) {
+                    d[e] += wj*s[e];
+                }
+            }
+        }
+    }
+}
 
 // ggml_compute_forward_sigmoid_back
 

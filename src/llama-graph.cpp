@@ -4486,10 +4486,16 @@ ggml_tensor * llm_graph_context::build_attn(
         ggml_tensor * bias_table,
         ggml_tensor * sinks,
             float     kq_scale,
-            int       il) const {
+            int       il,
+            bool      kq_b_is_mask) const {
     const bool is_swa = hparams.is_swa(il);
 
     auto * inp_attn = inp->get_attn();
+
+    if (kq_b_is_mask) {
+        GGML_ASSERT(bias_table->type == (cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32));
+        return build_attn_iswa_impl(*this, inp_attn, wo, wo_b, wo_s, q_cur, k_cur, v_cur, nullptr, bias_table, nullptr, sinks, nullptr, kq_scale, il);
+    }
 
     const auto & attn_mask = is_swa ? inp_attn->self_attn_mask_swa : inp_attn->self_attn_mask;
 

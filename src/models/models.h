@@ -2669,6 +2669,8 @@ struct llama_model_inkling2 : public llama_model_base {
         bool folded_proj() const { return static_cast<const llama_model_inkling2 &>(model).fold_proj; }
         // normalized block stacks by block prefix: {states [n_embd, k, T], states^T [k, n_embd, T]}
         std::map<std::vector<ggml_tensor *>, std::pair<ggml_tensor *, ggml_tensor *>> mix_cache;
+        // normalized block stacks [n_embd, k, T] by block prefix, for the fused depth_mix path
+        std::map<std::vector<ggml_tensor *>, ggml_tensor *> mix_stack_cache;
         ggml_tensor * clip(ggml_tensor * cur, ggml_tensor * scale, float threshold, bool scaled = true);
         ggml_tensor * convolve(
                 ggml_tensor * cur,

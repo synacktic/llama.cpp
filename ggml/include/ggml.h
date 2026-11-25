@@ -435,6 +435,8 @@ extern "C" {
 
         GGML_OP_SIGMOID_BACK,
 
+        GGML_OP_DEPTH_MIX,
+
         GGML_OP_COUNT,
     };
 
@@ -1213,6 +1215,16 @@ extern "C" {
             struct ggml_tensor  * a,
             struct ggml_tensor  * b,
             float                 limit);
+
+    // attention over depth (inkling2): states = [stack; rms_norm(cur, eps)], w = softmax(scale * states^T query) over the states,
+    // result = states w. stack [n, k, T] (rows already normalized, may be NULL: k = 0), cur [n, T], query [n, nq] -> [n, nq, T]
+    GGML_API struct ggml_tensor * ggml_depth_mix(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * stack,
+            struct ggml_tensor  * cur,
+            struct ggml_tensor  * query,
+            float                 eps,
+            float                 scale);
 
     // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
     GGML_API struct ggml_tensor * ggml_situ_split(

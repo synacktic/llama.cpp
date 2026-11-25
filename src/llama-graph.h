@@ -1560,7 +1560,8 @@ struct llm_graph_context {
             ggml_tensor * bias_table, // [n_bins, n_head_q, n_tokens]
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+                   bool   kq_b_is_mask = false) const; // kq_b already holds bias + mask, in the flash-attention type
 
     //
     // pooling

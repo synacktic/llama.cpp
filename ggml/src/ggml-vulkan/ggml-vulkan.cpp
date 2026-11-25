@@ -4096,6 +4096,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_f32,        "dsv4_hc_pre_f32",        dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 0 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_pre_gated_f32,  "dsv4_hc_pre_gated_f32",  dsv4_hc_pre_f32_len,  dsv4_hc_pre_f32_data,  "main", 3, sizeof(vk_op_dsv4_hc_pre_push_constants),  {256, 1, 1}, { 256, 1 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_f32,       "dsv4_hc_post_f32",       dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 1 }, 1);
+    if (device->subgroup_arithmetic && device->subgroup_basic) {
+        // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators
+        const uint32_t dm_sg = (device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) ? 16 : 0;
+        ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32, "depth_mix_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1, false, dm_sg == 0, dm_sg);
+    }
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
@@ -8188,6 +8193,40 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { x_buf, r_buf, p_buf, c_buf, d_buf }, pc, { n_embd, n_tokens, 1 });
+}
+
+void ggml_vk_depth_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * cur   = dst->src[0];
+    const ggml_tensor * query = dst->src[1];
+    const ggml_tensor * stack = dst->src[2];
+
+    vk_pipeline pipeline = ctx->device->pipeline_depth_mix_f32;
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer c_buf = ggml_vk_tensor_subbuffer(ctx, cur,   true);
+    const vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, query, true);
+    const vk_subbuffer s_buf = stack ? ggml_vk_tensor_subbuffer(ctx, stack, true) : c_buf;
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
+
+    const uint32_t n_tokens = (uint32_t) ggml_nrows(cur);
+
+    vk_op_depth_mix_push_constants pc = {
+        (uint32_t) cur->ne[0], stack ? (uint32_t) stack->ne[1] : 0u, (uint32_t) query->ne[1],
+        ggml_vk_nb_elem(cur, 1),
+        ggml_vk_nb_elem(query, 1),
+        stack ? ggml_vk_nb_elem(stack, 1) : 0u, stack ? ggml_vk_nb_elem(stack, 2) : 0u,
+        ggml_vk_nb_elem(dst, 1), ggml_vk_nb_elem(dst, 2),
+        0, 0, 0, 0,
+        ggml_get_op_params_f32(dst, 0), ggml_get_op_params_f32(dst, 1),
+        0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, cur, query, stack, nullptr, dst);
+    pc.vec4_ok = ((pc.n | pc.nb_c1 | pc.nb_q1 | pc.nb_s1 | pc.nb_s2 | pc.nb_d1 | pc.nb_d2 |
+                   pc.c_offset | pc.q_offset | pc.s_offset | pc.d_offset) & 3) == 0;
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { c_buf, q_buf, s_buf, d_buf }, pc, { n_tokens, 1, 1 });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
@@ -13873,6 +13912,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         ggml_vk_dsv4_hc_post(ctx, compute_ctx, src0, src1, src2, src3, node);
 
         break;
+    case GGML_OP_DEPTH_MIX:
+        ggml_vk_depth_mix(ctx, compute_ctx, node);
+
+        break;
     case GGML_OP_MEAN:
         ggml_vk_mean(ctx, compute_ctx, src0, node);
 
@@ -17168,6 +17211,15 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     return op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous_rows(op->src[0]);
                 }
                 return false;
+            }
+        case GGML_OP_DEPTH_MIX:
+            {
+                // depth_mix.comp: at most 8 states and 4 queries, f32
+                const ggml_tensor * stack = op->src[2];
+                return device->pipeline_depth_mix_f32 != nullptr && op->type == GGML_TYPE_F32 &&
+                       op->src[0]->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
+                       (!stack || stack->type == GGML_TYPE_F32) &&
+                       (stack ? stack->ne[1] : 0) + 1 <= 8 && op->src[1]->ne[1] <= 4;
             }
         case GGML_OP_DSV4_HC_COMB:
         case GGML_OP_DSV4_HC_PRE:
