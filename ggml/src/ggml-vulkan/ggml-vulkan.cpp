@@ -3301,6 +3301,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         return is_rdna3_or_4 ? 4u : rows;
     };
     uint32_t rm_iq = 2 * rm_kq;
+    // top3-hillclimb experiment: env overrides for rows per workgroup
+    if (const char * e = getenv("GGML_VK_RM_IQ")) { rm_iq = std::max(1, atoi(e)); }
+    if (const char * e = getenv("GGML_VK_RM_KQ")) { rm_kq = std::max(1, atoi(e)); }
+    if (const char * e = getenv("GGML_VK_RM_STDQ")) { rm_stdq = std::max(1, atoi(e)); }
+    if (const char * e = getenv("GGML_VK_RM_KQ_INT")) { rm_kq_int = std::max(1, atoi(e)); }
 
     const bool use_subgroups = device->subgroup_arithmetic;
     // The Imagination proprietary compiler rejects the subgroup-only dequant mul_mat_vec
