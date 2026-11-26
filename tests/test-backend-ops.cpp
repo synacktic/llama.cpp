@@ -16363,6 +16363,11 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 32768, 512, true, true, 0.0f, 0.0f, GGML_PREC_F32,
                                                         kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 24));
     }
+    // qwen3.6 / coder-next prefill attention over 32K of cache (D 256, 2 KV heads x 8), 1024-row ubatch; inkling 1024 rows
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 32768, 1024, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 32768, 1024, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 24));
     // top-3 prefill matmuls (n = ubatch tokens): MoE experts of qwen3.6 (256x8, q4_K/q6_K), coder-next (512x10, q3_K/q4_K/q5_K),
     // inkling2 (128x8, iq4_nl), plus dense references
     for (int64_t n : {512, 1024, 2048}) {

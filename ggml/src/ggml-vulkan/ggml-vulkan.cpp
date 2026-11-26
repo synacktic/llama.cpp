@@ -1545,10 +1545,14 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         uint32_t wg_sz = sg_per_gw * sg_sz;
         uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
         uint32_t p_per_iter = intel_gpu ? (hsk > 256 ? 16 : 32) : 16;
+        // top3-hillclimb: tuning overrides for sweeps (GGML_VK_XE_FA_ODIV / _PPI / _GQAF)
+        if (const char * e = getenv("GGML_VK_XE_FA_ODIV")) { output_div = std::max(1, atoi(e)); }
+        if (const char * e = getenv("GGML_VK_XE_FA_PPI"))  { p_per_iter = std::max(8, atoi(e)); }
         uint32_t q_in_reg = hsk > 512 ? hsk - 384 : std::min(128u, hsk);
         uint32_t q_in_shmem = hsk - q_in_reg;
         uint32_t wg_row = 256u / output_div;
         uint32_t gqa_fold = (pipeline_state.multi_head_mask || qk_ratio != pv_ratio) ? 1 : 16;
+        if (const char * e = getenv("GGML_VK_XE_FA_GQAF")) { gqa_fold = std::min(gqa_fold, (uint32_t) std::max(1, atoi(e))); }
         uint32_t max_fold_rows = sg_sz <= 16 ? 16 : 8;
 
         while (gqa_fold > 1 && (qk_ratio % gqa_fold != 0 || gqa_fold * output_div > max_fold_rows)) {
