@@ -9269,7 +9269,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         static const int fadq_mode = getenv("GGML_VK_FADQ") ? atoi(getenv("GGML_VK_FADQ")) : 1;
         static const uint32_t fadq_split = getenv("GGML_VK_FADQ_SPLIT") ? (uint32_t) std::max(16, atoi(getenv("GGML_VK_FADQ_SPLIT"))) : 1024;
         static const uint32_t fadq_nsg = getenv("GGML_VK_FADQ_SG") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_SG"))) : 4;
-        static const uint32_t fadq_min_kv = getenv("GGML_VK_FADQ_MIN_KV") ? (uint32_t) atoi(getenv("GGML_VK_FADQ_MIN_KV")) : 2048;
+        // inkling2 SWA visits (~1.3K cells): this kernel 26 / 30-35 / 29-36 us vs 56 / 68 / 98 for f16 / q8_0 / q4_0 -> 512
+        static const uint32_t fadq_min_kv = getenv("GGML_VK_FADQ_MIN_KV") ? (uint32_t) atoi(getenv("GGML_VK_FADQ_MIN_KV")) : 512;
         float fscale = 1.0f, fmax_bias = 0.0f, fsoftcap = 0.0f;
         memcpy(&fscale,    (const float *) dst->op_params + 0, sizeof(float));
         memcpy(&fmax_bias, (const float *) dst->op_params + 1, sizeof(float));
@@ -9285,8 +9286,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t D = (uint32_t) HSK;
         // rows x 8-dim chunks per lane are bounded (registers): more rows go to more subgroups (row groups) that read the same
         // K/V (cache hits); the remaining subgroups of the workgroup split the positions
-        static const uint32_t fadq_rmax = getenv("GGML_VK_FADQ_RMAX") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_RMAX"))) : 8;
+        // budget rows x chunks per subgroup: 4 for head size 128 (inkling2 2-row verify q8_0 128K 4.51 -> 3.58 ms), 8 for 256
+        // (qwen 4-row verify 13.3 ms at 8 vs 15.4 at 4)
+        static const uint32_t fadq_rmax_env = getenv("GGML_VK_FADQ_RMAX") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_RMAX"))) : 0;
         const uint32_t NCH = std::max(1u, D / 128);
+        const uint32_t fadq_rmax = fadq_rmax_env ? fadq_rmax_env : (NCH == 1 ? 4 : 8);
         const uint32_t RG = std::max(1u, CEIL_DIV(R * NCH, fadq_rmax));
         const uint32_t RS = std::max(1u, CEIL_DIV(R, RG));
         const uint32_t PS = std::max(1u, fadq_nsg / RG);
@@ -9324,7 +9328,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
             const uint32_t chunk = 16 * PS;
             // splits of up to GGML_VK_FADQ_SPLIT positions, smaller for short caches so that ~GGML_VK_FADQ_WGS workgroups run
-            static const uint32_t fadq_wgs = getenv("GGML_VK_FADQ_WGS") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_WGS"))) : 128;
+            static const uint32_t fadq_wgs = getenv("GGML_VK_FADQ_WGS") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_WGS"))) : 256;
             const uint32_t per_wg = CEIL_DIV((uint64_t) KV * nek2 * neq3, fadq_wgs);
             const uint32_t split_kv = CEIL_DIV(std::min<uint32_t>(fadq_split, std::max<uint32_t>(per_wg, chunk)), chunk) * chunk;
             const uint32_t k_num = CEIL_DIV(KV, split_kv);
