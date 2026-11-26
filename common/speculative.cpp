@@ -2572,6 +2572,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
 
         // consecutive accept rounds with low acceptance fraction (< 0.5)
         int n_low = 0;
+
+        // top3-hillclimb: drafted tokens submitted per round (the n_min chain check is unchanged): starts small, doubles
+        // after a fully accepted draft, halves after a rejected one - a wrong long match costs a short verify
+        int n_cap = 0;
     };
 
     std::vector<seq_info> sinfos;
@@ -2599,11 +2603,18 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         sinfos.resize(n_seq);
     }
 
+    // LLAMA_NGRAM_MOD_CAP0: drafted tokens submitted at first (default 16; 0 = always n_max, the upstream behavior)
+    int cap0() const {
+        static const int c = std::getenv("LLAMA_NGRAM_MOD_CAP0") ? std::atoi(std::getenv("LLAMA_NGRAM_MOD_CAP0")) : 16;
+        return c <= 0 ? params.n_max : std::min(c, params.n_max);
+    }
+
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         auto & sinfo = sinfos[seq_id];
 
         sinfo.i_last = 0;
         sinfo.n_draft_last = 0;
+        sinfo.n_cap = cap0();
 
         const size_t n = mod.get_n();
         if (prompt.size() < n) {
@@ -2673,7 +2684,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
             result[n + i] = token;
         }
 
-        // only return the m tokens that were drafted
+        // only return the m tokens that were drafted (at most n_cap of them)
+        if (sinfo.n_cap <= 0) {
+            sinfo.n_cap = cap0();
+        }
+        if (result.size() > n + (size_t) sinfo.n_cap) {
+            result.resize(n + sinfo.n_cap);
+        }
         for (size_t i = 0; n + i < result.size(); ++i) {
             result[i] = result[n + i];
         }
@@ -2711,6 +2728,11 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
         // compute acceptance fraction if we have a recorded draft length
         if (sinfo.n_draft_last > 0) {
             const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
+            if (f_acc >= 0.9) {
+                sinfo.n_cap = std::min(params.n_max, std::max(sinfo.n_cap, 1) * 2);
+            } else if (f_acc < 0.5) {
+                sinfo.n_cap = std::max(8, sinfo.n_cap / 2);
+            }
             if (f_acc < 0.25) {
                 sinfo.n_low++;
                 if (sinfo.n_low >= 5) {
