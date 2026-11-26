@@ -14957,7 +14957,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // qwen3-next / qwen3.6-shaped decode and verify (2 KV heads x 8, head size 256) over f16 / quantized caches
     for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
         for (int64_t kv : {1000, 4096}) {
-            for (int64_t nb : {1, 2, 4}) {
+            for (int64_t nb : {1, 2, 3, 4, 5}) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
                                                                 t, t, {0, 2, 1, 3}));
             }
@@ -16327,9 +16327,9 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                                                             t, t, {0, 2, 1, 3}, false, false, 0, 0, 24));
         }
     }
-    // qwen3-next / qwen3.6 decode (1 token) and DFlash verify (4 tokens) at 64K / 128K: 2 KV heads x 8, head size 256
-    for (int64_t kv : {65536, 131072}) {
-        for (int64_t nb : {1, 4}) {
+    // qwen3-next / qwen3.6 decode (1 token), MTP-1 verify (2) and DFlash verify (4 tokens) at 32K-128K: 2 KV heads x 8, head 256
+    for (int64_t kv : {32768, 65536, 131072}) {
+        for (int64_t nb : {1, 2, 3, 4}) {
             for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
                 test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
                                                                 t, t, {0, 2, 1, 3}));

@@ -9613,7 +9613,16 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     xe_fa_opt = false;
                 }
             } else {
-                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false };
+                // top3-hillclimb: GGML_VK_XE_FA_POW2N=1 builds the decode pipeline for the next power of two of the query rows. NB
+                // 3 rows run 2-3x slower than 4 here (qwen 2x8 heads, 32K: 2.33 vs 1.15 ms) and rounding up made it worse (2.90):
+                // off by default. (The deployed speculation never verifies 3 tokens: MTP-1 = 2, ngram drafts >= 8.)
+                static const bool xe_pow2n = getenv("GGML_VK_XE_FA_POW2N") && atoi(getenv("GGML_VK_XE_FA_POW2N")) != 0;
+                uint32_t xe_decode_n = 1;
+                while (xe_decode_n < (uint32_t) neq1) {
+                    xe_decode_n <<= 1;
+                }
+                xe_decode_n = xe_pow2n ? std::min<uint32_t>(xe_decode_n, 8u) : (uint32_t) neq1;
+                vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, xe_decode_n, false, false, false, false };
                 decode_state.k_q8 = xe_k_q8;
                 decode_state.v_q8 = xe_v_q8;
                 decode_state.unaligned_seq_len = nek1 % 256 != 0;
