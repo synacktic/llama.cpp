@@ -14939,6 +14939,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             }
         }
     }
+    // inkling2 prefill matmuls (IQ4_NL, 512-token ubatch): dense projections and the 128-expert MoE
+    for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{6552, 2304}, {2304, 3072}, {2304, 2304}, {1024, 2304}, {2048, 2304}, {1056, 2304}}) {
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, mk.first, 512, mk.second, {1, 1}, {1, 1}));
+    }
+    for (int64_t k : {2304, 1152}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 512, k));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8, false, 2304, 37, k));
+    }
     // inkling2-shaped decode with quantized K and/or V (Intel Xe decode kernels read q8_0 directly; the split-K decode reads
     // f16 / q8_0 / q4_0 / q8_0+q4_0): 8 KV heads x 3, sinks, per-head and shared masks, sequence lengths on and off the
     // 32/256 chunk grid
@@ -16244,6 +16252,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 256, 1)); // PP-256
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 512, 1)); // PP-512
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 32, 128, 1024, 1)); // PP-1024
+    // top3-hillclimb: qwen3.6 / coder-next ubatch sizes (16 k heads, 32 v heads)
+    for (int64_t t : {512, 1024, 2048, 4096}) {
+        test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, t, 1, 2));
+    }
     // MMA-eligible prefill sweep (16 heads, d=128, K=1): Vulkan cm2 vs CUDA MMA
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 64, 1));
     test_cases.emplace_back(new test_gated_delta_net(GGML_TYPE_F32, 16, 128, 128, 1));
@@ -16350,6 +16362,38 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     for (ggml_type kvt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
         test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 32768, 512, true, true, 0.0f, 0.0f, GGML_PREC_F32,
                                                         kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    }
+    // top-3 prefill matmuls (n = ubatch tokens): MoE experts of qwen3.6 (256x8, q4_K/q6_K), coder-next (512x10, q3_K/q4_K/q5_K),
+    // inkling2 (128x8, iq4_nl), plus dense references
+    for (int64_t n : {512, 1024, 2048}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 256, 8,  false,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K,   GGML_TYPE_F32, 256, 8,  false, 2048, n,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q3_K,   GGML_TYPE_F32, 512, 10, false,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,   GGML_TYPE_F32, 512, 10, false, 2048, n,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8,  false, 2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8,  false, 2304, n, 1152));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 6552, n, 2304, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_F16,    GGML_TYPE_F32, 4096, n, 2048, {1, 1}, {1, 1}));
+    }
+    // top-3 decode GEMVs (n = 1 token, 2 = MTP/ngram verify): MoE experts and the dense projections
+    for (int64_t n : {1, 2}) {
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 256, 8,  false,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 256, 8,  false, 2048, n,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q6_K,   GGML_TYPE_F32, 256, 8,  false, 2048, n,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q3_K,   GGML_TYPE_F32, 512, 10, false,  512, n, 2048));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q4_K,   GGML_TYPE_F32, 512, 10, false, 2048, n,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_Q5_K,   GGML_TYPE_F32, 512, 10, false, 2048, n,  512));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8,  false, 2304, n, 2304));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, 128, 8,  false, 2304, n, 1152));
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{6552, 2304}, {2304, 3072}, {1024, 2304}, {2048, 2304}, {1056, 2304}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_IQ4_NL, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+        for (auto mk : std::vector<std::pair<int64_t, int64_t>>{{512, 2048}, {8192, 2048}, {2048, 4096}, {4096, 2048}, {32, 2048}}) {
+            test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q4_K, GGML_TYPE_F32, mk.first, n, mk.second, {1, 1}, {1, 1}));
+        }
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 8192, n, 2048, {1, 1}, {1, 1}));
+        test_cases.emplace_back(new test_mul_mat(GGML_TYPE_Q6_K, GGML_TYPE_F32, 2048, n,  512, {1, 1}, {1, 1}));
     }
     return test_cases;
 }
