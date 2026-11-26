@@ -2803,10 +2803,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         // Intel coopmat1 pins each pipeline's required subgroup size to its warptile WARP element.
         const bool cm1_pin = device->vendor_id == VK_VENDOR_ID_INTEL;
 
-        // Intel coopmat1 uses a dedicated large-tile config for quant matmul_id.
+        // Intel coopmat1 uses SIMD16 (WARP=16) tiles for quant matmul_id: keeps GRFs <= 85 (full 8-thread/EU occupancy),
+        // SLM <= 20 KB (2 WGs/Xe-core), and avoids idle column warps on sparse MoE routing.
         std::vector<vk_tile_config> tc_mmq_id = tc_mmq;
         if (cm1_pin) {
-            tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, device->coopmat_m, device->coopmat_n, device->coopmat_k, 32 }, { 128, 128, 1 }, 32 };
+            const uint32_t tm = device->coopmat_m, tn = device->coopmat_n, tk = device->coopmat_k;
+            if (device->subgroup_min_size <= 16 && tm <= 16 && tn <= 16) {
+                uint32_t bs = 256, bm = 128, bn = 64, wm = 32, wn = 16, warp = 16;
+                if (const char * e = getenv("GGML_VK_MMID_TILE")) {
+                    sscanf(e, "%u,%u,%u,%u,%u,%u", &bs, &bm, &bn, &wm, &wn, &warp);
+                }
+                tc_mmq_id[0] = { {  64,  64, 16, 32, 16, 16, 2, tm, tn, tk, 16 }, {  64, 16, 1 }, 32 };
+                tc_mmq_id[1] = { { 128, 128, 32, 32, 32, 16, 2, tm, tn, tk, 16 }, { 128, 32, 1 }, 32 };
+                tc_mmq_id[2] = { {  bs,  bm, bn, 32, wm, wn, 2, tm, tn, tk, warp }, { bm, bn, 1 }, 32 };
+            } else {
+                tc_mmq_id[2] = { { 512, 128, 128, 32, 32, 32, 2, tm, tn, tk, 32 }, { 128, 128, 1 }, 32 };
+            }
         }
 
         auto cm1_create = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc_base,
