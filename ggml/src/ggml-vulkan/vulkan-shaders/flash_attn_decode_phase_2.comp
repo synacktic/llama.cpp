@@ -14,6 +14,10 @@ layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 layout (binding = 0) readonly buffer PV4 {f16vec4 data_pv4[];};
 layout (binding = 1) readonly buffer V {float16_t data_v[];};
 layout (binding = 1) readonly buffer VV4 {f16vec4 data_vv4[];};
+#ifdef V_Q8_0
+// q8_0 V: the strides p.nbv1/2/3 are in bytes (head rows of HSV/32 blocks of 34 bytes, word aligned for HSV % 64 == 0)
+layout (binding = 1) readonly buffer VU32 {uint data_vu32[];};
+#endif
 layout (binding = 2) readonly buffer MAX {float data_max[];};
 layout (binding = 3) readonly buffer S {float data_s[];};
 layout (binding = 4) buffer OV4 {vec4 data_ov4[];};
@@ -109,6 +113,57 @@ shared shf16v4_alias {
     f16vec4 F16V4sh[(SLM_POOL_SIZE_GLOBAL_MAX + SLM_POOL_SIZE_SOFTMAX_SUM + SLM_POOL_SIZE_MAX * 2) / 2 + SLM_POOL_SIZE_OOB_STAGING];
 } F16V4Poolsh;
 
+#ifdef V_Q8_0
+// per subgroup a dequantized [Bc dims x TK positions] V tile. The shared blocks alias each other, so it sits past all of
+// them; the pad has a literal size (a spec-constant-sized member before it would be laid out with its default length):
+// 20 KB covers the P / max / output pools for pv_ratio * out rows <= 16 (host check)
+shared vq8_block {
+    f16vec4 pad[2560];
+    f16vec4 tile[sg_count * Bc * TK / 4];
+} Vq8Poolsh;
+
+// 4 signed int8 (one word) to f16 without int->float conversions: the biased bytes become the mantissa of 1024 + x
+f16vec4 q8x4_to_f16(const uint w) {
+    const uint lo = ((w & 0x00FF00FFu) ^ 0x00800080u) | 0x64006400u;          // bytes 0, 2
+    const uint hi = (((w >> 8) & 0x00FF00FFu) ^ 0x00800080u) | 0x64006400u;   // bytes 1, 3
+    const f16vec2 l = unpackFloat2x16(lo) - f16vec2(1152.0);
+    const f16vec2 h = unpackFloat2x16(hi) - f16vec2(1152.0);
+    return f16vec4(l.x, h.x, l.y, h.y);
+}
+
+// lane = position pos0 + lane (TK == SubGroupSize): its Bc dims starting at dim d0 of the head row, as the column-major
+// [TM x TK] tiles coopMatLoad expects (element (m, k) of tile c at c*TM*TK + k*TM + m); zero past the sequence
+void vq8_stage(const uint vq8_head_bytes, const uint pos0, const uint d0, const uint lane, const uint sg) {
+    const uint pos = pos0 + lane;
+    const uint tbase = sg * Bc * TK / 4;
+    if (pos >= p.nek1) {
+        [[unroll]] for (uint c = 0; c < Bc / TM; ++c) {
+            [[unroll]] for (uint m4 = 0; m4 < TM / 4; ++m4) {
+                Vq8Poolsh.tile[tbase + (c * TM * TK + lane * TM) / 4 + m4] = f16vec4(0.0);
+            }
+        }
+        return;
+    }
+    const uint row = vq8_head_bytes + pos * p.nbv1;   // word aligned
+    const uint blk = row + (d0 / 32) * 34;            // the block of these dims
+    const uint dw = data_vu32[blk / 4];
+    const float16_t d = float16_t(unpackHalf2x16(dw >> ((blk % 4) * 8)).x);
+    const uint q0 = blk + 2 + (d0 % 32);              // first quant byte: word or half-word aligned
+    const uint w0 = q0 / 4;
+    const bool half_aligned = (q0 % 4) != 0;
+    [[unroll]] for (uint e4 = 0; e4 < Bc / 4; ++e4) {
+        uint word;
+        if (half_aligned) {
+            word = (data_vu32[w0 + e4] >> 16) | (data_vu32[w0 + e4 + 1] << 16);
+        } else {
+            word = data_vu32[w0 + e4];
+        }
+        const uint dim = e4 * 4;   // within the Bc slice
+        Vq8Poolsh.tile[tbase + ((dim / TM) * TM * TK + lane * TM + dim % TM) / 4] = q8x4_to_f16(word) * d;
+    }
+}
+#endif
+
 void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint head_v_idx = gl_WorkGroupID.y;
@@ -131,6 +186,9 @@ void main() {
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
     const float POS_FLT_MAX_OVER_2 = uintBitsToFloat(0x7EFFFFFF);
     uint v_offset = v_base;
+#ifdef V_Q8_0
+    const uint vq8_head_bytes = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2;
+#endif
 
     coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> OMat[omat_row][omat_col];
     f16vec4 pv4_temp[p_loops];
@@ -292,9 +350,19 @@ void main() {
         {
             const uint coord_p = psh_base + sh_pingpong_load * psh_size + sg * TK;
             coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> VMat[omat_col];
+#ifdef V_Q8_0
+            vq8_stage(vq8_head_bytes, loop * p_per_loop + sg * TK, v_idx * Bc, lane, sg);
+            subgroupMemoryBarrierShared();
+            subgroupBarrier();
+            [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+                coopMatLoad(VMat[c], Vq8Poolsh.tile, sg * Bc * TK / 4 + c * TM * TK / 4, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+            subgroupBarrier();
+#else
             [[unroll]] for (uint c = 0; c < omat_col; ++c) {
                 coopMatLoad(VMat[c], data_v, v_offset + TM * c, v_dim, gl_CooperativeMatrixLayoutColumnMajor);
             }
+#endif
             [[unroll]] for (uint r = 0; r < omat_row; ++r) {
                 coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> PMat;
                 coopMatLoad(PMat, F16Poolsh.F16sh, coord_p + r * TN * p_per_loop, p_per_loop, gl_CooperativeMatrixLayoutColumnMajor);
@@ -336,6 +404,15 @@ void main() {
         }
 
         barrier();
+#ifdef V_Q8_0
+        vq8_stage(vq8_head_bytes, loop_count * p_per_loop + sg * TK, v_idx * Bc, lane, sg);
+        subgroupMemoryBarrierShared();
+        subgroupBarrier();
+        [[unroll]] for (uint c = 0; c < omat_col; ++c) {
+            coopMatLoad(VMat[c], Vq8Poolsh.tile, sg * Bc * TK / 4 + c * TM * TK / 4, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
+        }
+        subgroupBarrier();
+#else
         const uint v_global_coord_base = sg * TK + loop_count * p_per_loop;
         const uint v_global_offset = (v_base + loop_count * p_per_loop * p.nbv1) / 4;
         const uint vv4sh_base = psh_base / 4 + sg * TM * TK / 4;
@@ -354,6 +431,7 @@ void main() {
             coopMatLoad(VMat[c], F16V4Poolsh.F16V4sh, vv4sh_base, TM / 4, gl_CooperativeMatrixLayoutColumnMajor);
             subgroupBarrier();
         }
+#endif
 
         [[unroll]] for (uint r = 0; r < omat_row; ++r) {
             [[unroll]] for (uint c = 0; c < omat_col; ++c) {

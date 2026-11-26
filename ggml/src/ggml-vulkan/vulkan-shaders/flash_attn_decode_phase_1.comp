@@ -13,6 +13,12 @@ layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer Q {float16_t data_q[];};
 layout (binding = 1) readonly buffer KV4 {f16vec4 data_kv4[];};
+#ifdef K_Q8_0
+// q8_0 K: the strides p.nbk1/2/3 are in bytes; a head row (HSK/32 blocks of 34 bytes, HSK % 64 == 0) is a whole number of
+// 32-bit words, so the tile is fetched with aligned word loads and dequantized to f16 in shared memory
+layout (binding = 1) readonly buffer KU32 {uint data_ku32[];};
+layout (binding = 1) readonly buffer KU64 {uvec2 data_ku64[];};
+#endif
 layout (binding = 2) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) buffer P {float16_t data_p[];};
 layout (binding = 4) buffer MAX {float data_max[];};
@@ -87,6 +93,68 @@ shared shf16v4_alias {
     f16vec4 F16V4sh[ksh_size / 4];
 } F16V4Poolsh;
 
+#ifdef K_Q8_0
+const uint kq8_blocks = HSK / 32;
+
+// 4 signed int8 (one word) to f16 without int->float conversions: the biased bytes become the mantissa of 1024 + x
+f16vec4 q8x4_to_f16(const uint w) {
+    const uint lo = ((w & 0x00FF00FFu) ^ 0x00800080u) | 0x64006400u;          // bytes 0, 2
+    const uint hi = (((w >> 8) & 0x00FF00FFu) ^ 0x00800080u) | 0x64006400u;   // bytes 1, 3
+    const f16vec2 l = unpackFloat2x16(lo) - f16vec2(1152.0);
+    const f16vec2 h = unpackFloat2x16(hi) - f16vec2(1152.0);
+    return f16vec4(l.x, h.x, l.y, h.y);
+}
+
+const uint kq8_pairs = kq8_blocks / 2;   // two blocks = 68 bytes = 17 aligned words
+
+// rows [row0, row0 + p_per_loop) of this chunk into the f16 K tile (the layout of the f16 path's k_in_shmem staging):
+// each invocation loads a block pair of one row straight into registers and dequantizes it
+void kq8_stage(const uint kq8_head_words, const uint row0, const uint wg_lane) {
+    const uint row_stride = p.nbk1 / 4;
+    // rows and heads on 8-byte boundaries (the cache layout for HSK % 128 == 0): wide loads
+    const bool kq8_wide = ((p.nbk1 | p.nbk2 | p.nbk3) % 8) == 0;
+    [[unroll]] for (uint t = wg_lane; t < p_per_loop * kq8_pairs; t += WorkGroupSize) {
+        const uint r = t / kq8_pairs;
+        const uint bp = t % kq8_pairs;
+        const uint pos = min(row0 + r, p.nek1 - 1);
+        const uint base = kq8_head_words + pos * row_stride + bp * 17;
+        uint w[17];
+        if (kq8_wide) {
+            // 8-byte aligned rows: 9 uvec2 loads; an odd pair starts 4 bytes into its first one
+            const uint b8 = (base - (bp & 1)) / 2;
+            uint u[18];
+            [[unroll]] for (uint i = 0; i < 9; ++i) {
+                const uvec2 v = data_ku64[b8 + i];
+                u[2 * i] = v.x;
+                u[2 * i + 1] = v.y;
+            }
+            const bool sh = (bp & 1) != 0;
+            [[unroll]] for (uint i = 0; i < 17; ++i) {
+                w[i] = sh ? u[i + 1] : u[i];
+            }
+        } else {
+            [[unroll]] for (uint i = 0; i < 17; ++i) {
+                w[i] = data_ku32[base + i];
+            }
+        }
+        // even block: scale in the low half of w[0], quants from byte 2 (half-word aligned);
+        // odd block: scale in the high half of w[8], quants in w[9..16]
+        const float16_t d0 = float16_t(unpackHalf2x16(w[0]).x);
+        const float16_t d1 = float16_t(unpackHalf2x16(w[8]).y);
+        [[unroll]] for (uint e4 = 0; e4 < 8; ++e4) {
+            const uint q0w = (w[e4] >> 16) | (w[e4 + 1] << 16);
+            const uint q1w = w[9 + e4];
+            const f16vec4 q0 = q8x4_to_f16(q0w);
+            const f16vec4 q1 = q8x4_to_f16(q1w);
+            const uint dim0 = bp * 64 + e4 * 4;
+            const uint dim1 = dim0 + 32;
+            F16V4Poolsh.F16V4sh[(r * TK + (dim0 / TK) * TK * p_per_loop) / 4 + (dim0 % TK) / 4] = q0 * d0;
+            F16V4Poolsh.F16V4sh[(r * TK + (dim1 / TK) * TK * p_per_loop) / 4 + (dim1 % TK) / 4] = q1 * d1;
+        }
+    }
+}
+#endif
+
 void main() {
     const uint lane = gl_SubgroupInvocationID;
     const uint head_k_idx = gl_WorkGroupID.x % p.nek2;
@@ -145,6 +213,9 @@ void main() {
         }
     }
 
+#ifdef K_Q8_0
+    const uint kq8_head_words = (batch_k_idx * p.nbk3 + head_k_idx * p.nbk2) / 4;
+#else
     if (k_in_shmem) {
         [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
             const uint flat_offset = idx * WorkGroupSize + wg_lane;
@@ -158,10 +229,18 @@ void main() {
             F16V4Poolsh.F16V4sh[ksh_offset] = data_kv4[k_offset];
         }
     }
+#endif
 
     [[unroll]] for (uint pl = 0; pl < p_loops; ++pl) {
         f16vec4 kv4_temp[k_loops];
 
+#ifdef K_Q8_0
+        // q8_0: stage this chunk (no register prefetch of the next one)
+        if (pl > 0) {
+            barrier();
+        }
+        kq8_stage(kq8_head_words, p_idx * p_reduce + pl * p_per_loop, wg_lane);
+#else
         if (k_in_shmem) {
             if (pl + 1 < p_loops) {
                 [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
@@ -174,6 +253,7 @@ void main() {
                 }
             }
         }
+#endif
 
         barrier();
         if (sg < Br) {
@@ -187,7 +267,11 @@ void main() {
                 }
 
                 [[unroll]] for (uint c = 0; c < pmat_count; ++c) {
+#ifdef K_Q8_0
+                    if (true) {
+#else
                     if (k_in_shmem) {
+#endif
                         const uint coord = loop * TK * p_per_loop + c * TM * TK;
                         coopMatLoad(KMat[c], F16Poolsh.F16sh, coord, TK, gl_CooperativeMatrixLayoutRowMajor);
                     } else {
@@ -219,6 +303,7 @@ void main() {
 
         barrier();
 
+#ifndef K_Q8_0
         if (k_in_shmem) {
             if (pl + 1 < p_loops) {
                 [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
@@ -232,6 +317,7 @@ void main() {
                 }
             }
         }
+#endif
     }
 
     barrier();

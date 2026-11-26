@@ -1270,6 +1270,11 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
 
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
+    // top3-hillclimb: GGML_VK_FA_STAGING=1 stages K/V tiles through shared memory on any vendor (quantized K/V on Intel)
+    static const int fa_staging = getenv("GGML_VK_FA_STAGING") ? atoi(getenv("GGML_VK_FA_STAGING")) : -1;
+    if (fa_staging >= 0 && hsk < 256 && hsv < 256) {
+        result.shmem_staging = fa_staging ? 1 : 0;
+    }
 
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {
         result.block_rows /= 2;
@@ -1625,7 +1630,9 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         size_t shmem_ph2_sz = 0;
 
         // Phase 1 shmem size calculation
-        const uint32_t p_chunk_ph1 = 32;
+        // top3-hillclimb: GGML_VK_XE_FA_PCHUNK sets the positions per phase-1 workgroup (default 32)
+        static const uint32_t pchunk_env = getenv("GGML_VK_XE_FA_PCHUNK") ? (uint32_t) atoi(getenv("GGML_VK_XE_FA_PCHUNK")) : 32;
+        const uint32_t p_chunk_ph1 = pchunk_env;
         // Phase 1 k shmem staging for extreme large hsk is capped within shader, bypass that check
         uint32_t pmat_row = CEIL_DIV(qk_ratio, tn);
         uint32_t aligned_q_len = upper_power_of_2(pipeline_state.decode_n);
@@ -1958,7 +1965,9 @@ static bool ggml_vk_fa_type_needs_shmem(ggml_type type) {
 
 static bool ggml_vk_fa_scalar_uses_mmq(const vk_device& device, ggml_type k_type, ggml_type v_type) {
 #if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
-    return device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
+    // top3-hillclimb: GGML_VK_FA_NO_MMQ=1 dequantizes K instead of the integer-dot path
+    static const bool no_mmq = getenv("GGML_VK_FA_NO_MMQ") != nullptr && atoi(getenv("GGML_VK_FA_NO_MMQ")) != 0;
+    return !no_mmq && device->integer_dot_product && device->integer_dot_signed && device->subgroup_clustered &&
            !ggml_vk_fa_type_needs_shmem(v_type) &&
            (k_type == GGML_TYPE_Q4_0 || k_type == GGML_TYPE_Q4_1 ||
             k_type == GGML_TYPE_Q5_0 || k_type == GGML_TYPE_Q5_1 ||
@@ -3639,8 +3648,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                                              xe_fa_params.decode_params.out_row_per_wg_ph2, xe_fa_params.subgroup_size[1], xe_fa_params.decode_params.split_p_per_iter_ph2,
                                              xe_fa_params.decode_params.p_chunk_ph1, xe_fa_params.decode_params.out_col_per_wg_ph2,
                                              xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.decode_params.pipeline_flag_ph2 };
-            ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1", fa_decode_ph1_cm1_len, fa_decode_ph1_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
-            ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2", fa_decode_ph2_cm1_len, fa_decode_ph2_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
+            if (pipeline_state.k_q8) {
+                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1_kq8", fa_decode_ph1_kq8_cm1_len, fa_decode_ph1_kq8_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
+            } else {
+                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1", fa_decode_ph1_cm1_len, fa_decode_ph1_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
+            }
+            if (pipeline_state.v_q8) {
+                ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2_vq8", fa_decode_ph2_vq8_cm1_len, fa_decode_ph2_vq8_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
+            } else {
+                ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2", fa_decode_ph2_cm1_len, fa_decode_ph2_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
+            }
         }
 
         for (auto& it : device->pipeline_xe_fa_prefill) {
@@ -9168,6 +9185,8 @@ bool ggml_vk_flash_attn_coopmat_shmem_support(const vk_device& device, const vk_
     return supported;
 }
 
+static uint32_t pv_ratio_dbg(int64_t neq2, int64_t nev2) { return (uint32_t)(neq2 / nev2); }
+
 void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * q, const ggml_tensor * k, const ggml_tensor * v, const ggml_tensor * mask, const ggml_tensor * sinks, ggml_tensor * dst) {
     VK_LOG_DEBUG("ggml_vk_flash_attn((" << q << ", name=" << q->name << ", type=" << q->type << ", ne0=" << q->ne[0] << ", ne1=" << q->ne[1] << ", ne2=" << q->ne[2] << ", ne3=" << q->ne[3] << ", nb0=" << q->nb[0] << ", nb1=" << q->nb[1] << ", nb2=" << q->nb[2] << ", nb3=" << q->nb[3];
     std::cerr << "), (" << k << ", name=" << k->name << ", type=" << k->type << ", ne0=" << k->ne[0] << ", ne1=" << k->ne[1] << ", ne2=" << k->ne[2] << ", ne3=" << k->ne[3] << ", nb0=" << k->nb[0] << ", nb1=" << k->nb[1] << ", nb2=" << k->nb[2] << ", nb3=" << k->nb[3];
@@ -9384,11 +9403,44 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool xe_fa_opt = false;
     bool xe_fa_use_2phases = false;
     bool xe_fa_supported_platform = vk_dev->xe_fa_support && vk_dev->properties.deviceID != 0xFD80 && vk_dev->properties.deviceID != 0xFD81;
+    // quantized K/V converted to the dense f16 scratch (use_dequant_kv, prefill) take the Xe kernels too
+    const bool xe_fa_kv_scratch = use_dequant_kv && !kv_raw_strided;
     bool xe_fa_supported_usage = neq0 % 32 == 0 && nev0 % 16 == 0 && mask != nullptr && !use_sparse && max_bias == 0.0f && logit_softcap == 0.0f &&
-                                 tensor_aligned_with(k, 16u) && tensor_aligned_with(v, 16u);
-    bool xe_fa_supported_dtype = q->type == GGML_TYPE_F32 && k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 &&
+                                 (xe_fa_kv_scratch || (tensor_aligned_with(k, 16u) && tensor_aligned_with(v, 16u)));
+    // decode (<= 8 rows) reads q8_0 K and/or V directly: whole-word head rows (HS % 64 == 0) and word-aligned strides/offsets
+    static const bool no_xe_q8 = getenv("GGML_VK_NO_XE_FA_Q8") != nullptr;
+    auto xe_q8_ok = [&](const ggml_tensor * t, uint32_t hs) {
+        return !no_xe_q8 && t->type == GGML_TYPE_Q8_0 && hs % 64 == 0 &&
+               (t->nb[1] | t->nb[2] | t->nb[3]) % 4 == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 4 == 0;
+    };
+    const bool xe_decode_shape = neq1 <= 8 && (neq2 / nev2) <= 64;
+    // the kernels' shared pads cover HS <= 128 (K tile) and up to 16 output rows per V workgroup (pv_ratio <= 16)
+    const bool xe_k_q8 = xe_decode_shape && !xe_fa_kv_scratch && nek0 <= 128 && xe_q8_ok(k, (uint32_t) nek0);
+    const bool xe_v_q8 = xe_decode_shape && !xe_fa_kv_scratch && nev0 <= 128 && (neq2 / nev2) <= 16 && xe_q8_ok(v, (uint32_t) nev0);
+    const bool xe_k_ok = k->type == GGML_TYPE_F16 || xe_k_q8;
+    const bool xe_v_ok = v->type == GGML_TYPE_F16 || xe_v_q8;
+    if ((xe_k_q8 || xe_v_q8) && xe_k_ok && xe_v_ok) {
+        // the quantized rows are not 16-byte aligned (the usage check above): word alignment suffices for these kernels
+        xe_fa_supported_usage = neq0 % 32 == 0 && nev0 % 16 == 0 && mask != nullptr && !use_sparse && max_bias == 0.0f && logit_softcap == 0.0f &&
+                                (k->type != GGML_TYPE_F16 || tensor_aligned_with(k, 16u)) && (v->type != GGML_TYPE_F16 || tensor_aligned_with(v, 16u));
+    }
+    bool xe_fa_supported_dtype = q->type == GGML_TYPE_F32 &&
+                                 ((xe_k_ok && xe_v_ok) || xe_fa_kv_scratch) &&
                                  mask != nullptr && mask->type == GGML_TYPE_F16;
-    xe_fa_opt = xe_fa_supported_platform && xe_fa_supported_usage && xe_fa_supported_dtype;
+    // top3-hillclimb: GGML_VK_NO_XE_FA=1 turns the Intel Xe FA kernels off (A/B); GGML_VK_FA_TRACE=1 prints the path per shape
+    static const bool no_xe_fa = getenv("GGML_VK_NO_XE_FA") != nullptr && atoi(getenv("GGML_VK_NO_XE_FA")) != 0;
+    xe_fa_opt = !no_xe_fa && xe_fa_supported_platform && xe_fa_supported_usage && xe_fa_supported_dtype;
+    static const bool fa_trace = getenv("GGML_VK_FA_TRACE") != nullptr;
+    if (fa_trace) {
+        static std::set<std::string> seen;
+        const std::string key = std::to_string(neq1) + "x" + std::to_string(KV) + " " + ggml_type_name(k->type) +
+            (xe_fa_opt ? (neq1 > 8 || pv_ratio_dbg(neq2, nev2) > 64 ? " xe_fa prefill" : " xe_fa decode") :
+             tuning_params.path == FA_SCALAR ? " scalar" : tuning_params.path == FA_COOPMAT1 ? " coopmat1" : " coopmat2") +
+            (use_dequant_kv ? " dequant_kv" : "") + (xe_fa_opt && (xe_k_q8 || xe_v_q8) ? " q8_direct" : "") + " nem2=" + std::to_string(nem2);
+        if (seen.insert(key).second) {
+            fprintf(stderr, "ggml_vk_flash_attn: %s\n", key.c_str());
+        }
+    }
     std::pair<vk_pipeline, vk_pipeline> xe_fa_pipeline_dual_phases = { nullptr , nullptr };
     vk_pipeline xe_fa_pipeline = nullptr;
     size_t size_q_staging = 0;
@@ -9423,6 +9475,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 }
             } else {
                 vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, (uint32_t)neq1, false, false, false, false };
+                decode_state.k_q8 = xe_k_q8;
+                decode_state.v_q8 = xe_v_q8;
                 decode_state.unaligned_seq_len = nek1 % 256 != 0;
                 xe_fa_params = get_xe_fa_tuning_params(vk_dev, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
@@ -9731,12 +9785,35 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
         uint32_t batch_stride_k = uint32_t(nbk3 / ggml_type_size(k->type));
         uint32_t batch_stride_v = uint32_t(nbv3 / ggml_type_size(v->type));
+        uint32_t row_stride_k = k_stride;
+        uint32_t row_stride_v = v_stride;
+        if (xe_fa_use_2phases && xe_k_q8) {
+            // the q8_0 kernels take byte strides
+            row_stride_k = (uint32_t) nbk1; head_stride_k = (uint32_t) nbk2; batch_stride_k = (uint32_t) nbk3;
+        }
+        if (xe_fa_use_2phases && xe_v_q8) {
+            row_stride_v = (uint32_t) nbv1; head_stride_v = (uint32_t) nbv2; batch_stride_v = (uint32_t) nbv3;
+        }
+        if (fa_trace && (xe_k_q8 || xe_v_q8)) {
+            static int n_dbg = 0;
+            if (n_dbg++ < 4) {
+                fprintf(stderr, "xe_fa q8 strides: k %u %u %u  v %u %u %u  2ph %d\n", row_stride_k, head_stride_k, batch_stride_k,
+                        row_stride_v, head_stride_v, batch_stride_v, (int) xe_fa_use_2phases);
+            }
+        }
+        if (xe_fa_kv_scratch) {
+            // the dense f16 scratch: [HSK, KV, heads], strides in f16 elements (k_stride/v_stride are HSK/HSV already)
+            head_stride_k  = nbk2_eff / (uint32_t) sizeof(ggml_fp16_t);
+            head_stride_v  = nbv2_eff / (uint32_t) sizeof(ggml_fp16_t);
+            batch_stride_k = nbk3_eff / (uint32_t) sizeof(ggml_fp16_t);
+            batch_stride_v = nbv3_eff / (uint32_t) sizeof(ggml_fp16_t);
+        }
         uint32_t batch_stride_o = uint32_t(nb3 / ggml_type_size(dst->type));
 
         vk_xe_fa_push_constants pc_xe_fa = { (uint32_t)neq1, (uint32_t)neq2, (uint32_t)neq3,
                                              (uint32_t)nek1, (uint32_t)nek2, (uint32_t)nek3, (uint32_t)nev2, (uint32_t)nev3,
                                              (uint32_t)nem1, (uint32_t)nem2, (uint32_t)nem3,
-                                             q_stride, head_stride_q, k_stride, head_stride_k, v_stride, head_stride_v,
+                                             q_stride, head_stride_q, row_stride_k, head_stride_k, row_stride_v, head_stride_v,
                                              batch_stride_q, batch_stride_k, batch_stride_v, batch_stride_o,
                                              (sinks != nullptr) ? (1u << 16) : 0u, scale };
 
@@ -9759,16 +9836,22 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             ggml_pipeline_request_descriptor_sets(ctx, to_fp16_vk_0, 1);
             ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_0, q, q_buf, q_temp_buf);
 
+            // top3-hillclimb debug: GGML_VK_XE_FA_SKIP=1|2 skips phase 1|2 (wrong results; per-phase timing only)
+            static const int xe_skip = getenv("GGML_VK_XE_FA_SKIP") ? atoi(getenv("GGML_VK_XE_FA_SKIP")) : 0;
+            if (xe_skip != 1) {
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline_dual_phases.first, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline_dual_phases.first,
                 { q_temp_buf, k_buf, mask_buf, p_temp_buf, max_temp_buf },
                 pc_xe_fa, { (uint32_t)ph1_wg, (uint32_t)nek1, (uint32_t)neq3 });
+            }
 
             ggml_vk_sync_buffers(ctx, subctx);
+            if (xe_skip != 2) {
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline_dual_phases.second, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline_dual_phases.second,
                 { p_temp_buf, v_buf, max_temp_buf, sinks_buf, dst_buf },
                 pc_xe_fa, { (uint32_t)ph2_wg, (uint32_t)nev2, (uint32_t)neq3 });
+            }
 
             ctx->prealloc_x_need_sync = true;
         } else {

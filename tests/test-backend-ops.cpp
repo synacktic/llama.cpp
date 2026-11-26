@@ -14933,6 +14933,20 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1024, 2048, }) {
         for (int hs : { 64, 128, 256, }) {
             for (int nb : { 32, 64, }) {
+    // inkling2-shaped decode with quantized K and/or V (Intel Xe decode kernels read q8_0 directly): 8 KV heads x 3, sinks,
+    // per-head and shared masks, sequence lengths on and off the 32/256 chunk grid
+    for (ggml_type tk : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        for (ggml_type tv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+            for (int64_t mh : {24, 1}) {
+                for (int64_t kv : {1000, 4096}) {
+                    for (int64_t nbq : {1, 2}) {
+                        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nbq, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                                        tk, tv, {0, 2, 1, 3}, false, false, 0, 0, mh));
+                    }
+                }
+            }
+        }
+    }
                 for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
                     test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
                 }
@@ -16280,6 +16294,32 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
 
 
+    // inkling2 one-token decode at 128K: 8 KV heads x 3 query heads, per-head mask, sinks; head-major vs position-major K/V
+    for (int64_t mh : {24, 1}) {
+        for (auto perm : {std::array<int32_t, 4>{0, 1, 2, 3}, std::array<int32_t, 4>{0, 2, 1, 3}}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                            GGML_TYPE_F16, GGML_TYPE_F16, perm, false, false, 0, 0, mh));
+        }
+    }
+    // the same with quantized K/V (position-major, as the cache), one and two query rows
+    for (ggml_type kvt : {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t nbq : {1, 2}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, nbq, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                            kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 24));
+        }
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 2, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    // mixed K/V types at 128K (which phase of the Xe decode pays for the q8_0 staging)
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_Q8_0, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    // inkling2 prefill ubatch (512 rows) over 32K of cache: f16 vs q8_0 K/V
+    for (ggml_type kvt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 32768, 512, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    }
     return test_cases;
 }
 
