@@ -702,7 +702,18 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35MOE MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    // top3-hillclimb: LLAMA_MTP_HEAD_ROWS=K drafts only from the first K token ids (a row prefix of the LM head; the rest get
+    // -inf). The draft head is the biggest weight read of a draft step (248K x 2048 q6_K, 3.7 ms on the B390); ids < 98304
+    // cover 99.8% of English/code text. Drafts only: the target model still scores the full vocabulary.
+    static const int64_t mtp_head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
+    if (mtp_head_rows > 0 && mtp_head_rows < head_w->ne[1] && head_s == nullptr) {
+        ggml_tensor * w = ggml_view_2d(ctx0, head_w, head_w->ne[0], mtp_head_rows, head_w->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, w, cur);
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head_w->ne[1] - mtp_head_rows, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;
