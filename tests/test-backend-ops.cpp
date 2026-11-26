@@ -14933,23 +14933,33 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int kv : { 1024, 2048, }) {
         for (int hs : { 64, 128, 256, }) {
             for (int nb : { 32, 64, }) {
-    // inkling2-shaped decode with quantized K and/or V (Intel Xe decode kernels read q8_0 directly): 8 KV heads x 3, sinks,
-    // per-head and shared masks, sequence lengths on and off the 32/256 chunk grid
-    for (ggml_type tk : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
-        for (ggml_type tv : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
-            for (int64_t mh : {24, 1}) {
-                for (int64_t kv : {1000, 4096}) {
-                    for (int64_t nbq : {1, 2}) {
-                        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nbq, true, true, 0.0f, 0.0f, GGML_PREC_F32,
-                                                                        tk, tv, {0, 2, 1, 3}, false, false, 0, 0, mh));
-                    }
+                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
+                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
                 }
             }
         }
     }
-                for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, }) {
-                    test_cases.emplace_back(new test_flash_attn_ext(hs, hs, 8, {4, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV));
+    // inkling2-shaped decode with quantized K and/or V (Intel Xe decode kernels read q8_0 directly; the split-K decode reads
+    // f16 / q8_0 / q4_0 / q8_0+q4_0): 8 KV heads x 3, sinks, per-head and shared masks, sequence lengths on and off the
+    // 32/256 chunk grid
+    for (auto kvt : std::vector<std::pair<ggml_type, ggml_type>>{{GGML_TYPE_F16, GGML_TYPE_F16}, {GGML_TYPE_F16, GGML_TYPE_Q8_0},
+                                                                 {GGML_TYPE_Q8_0, GGML_TYPE_F16}, {GGML_TYPE_Q8_0, GGML_TYPE_Q8_0},
+                                                                 {GGML_TYPE_Q4_0, GGML_TYPE_Q4_0}, {GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}}) {
+        for (int64_t mh : {24, 1}) {
+            for (int64_t kv : {1000, 4096}) {
+                for (int64_t nbq : {1, 2}) {
+                    test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, nbq, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                                    kvt.first, kvt.second, {0, 2, 1, 3}, false, false, 0, 0, mh));
                 }
+            }
+        }
+    }
+    // qwen3-next / qwen3.6-shaped decode and verify (2 KV heads x 8, head size 256) over f16 / quantized caches
+    for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t kv : {1000, 4096}) {
+            for (int64_t nb : {1, 2, 4}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                                t, t, {0, 2, 1, 3}));
             }
         }
     }
@@ -16310,6 +16320,27 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
     }
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 2, true, true, 0.0f, 0.0f, GGML_PREC_F32,
                                                     GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    // inkling2 one-token decode at 1280 (the SWA window + a ubatch) and 16K-64K: f16 / q8_0 / q4_0 caches
+    for (int64_t kv : {1280, 16384, 32768, 65536}) {
+        for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+            test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, kv, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                            t, t, {0, 2, 1, 3}, false, false, 0, 0, 24));
+        }
+    }
+    // qwen3-next / qwen3.6 decode (1 token) and DFlash verify (4 tokens) at 64K / 128K: 2 KV heads x 8, head size 256
+    for (int64_t kv : {65536, 131072}) {
+        for (int64_t nb : {1, 4}) {
+            for (ggml_type t : {GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+                test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, kv, nb, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                                t, t, {0, 2, 1, 3}));
+            }
+        }
+    }
+    // K8V4: q8_0 K, q4_0 V
+    for (int64_t nbq : {1, 2}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, nbq, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    }
     // mixed K/V types at 128K (which phase of the Xe decode pays for the q8_0 staging)
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 131072, 1, true, true, 0.0f, 0.0f, GGML_PREC_F32,
                                                     GGML_TYPE_Q8_0, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 24));

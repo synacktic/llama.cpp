@@ -154,6 +154,22 @@ struct vk_flash_attn_push_constants {
 
 static_assert(sizeof(vk_flash_attn_push_constants) <= 128, "sizeof(vk_flash_attn_push_constants) must be <= 128");
 
+// top3-hillclimb: flash_attn_decode_kq.comp
+struct vk_fadq_push_constants {
+    uint32_t KV, n_head, n_tok;
+    uint32_t nem1, nem2, nem3;
+    uint32_t nbq1, nbq2, nbq3;
+    uint32_t nbk1, nbk2, nbk3;
+    uint32_t nbv1, nbv2, nbv3;
+    uint32_t nbm1, nbm2, nbm3;
+    uint32_t q3_per_k3;
+    uint32_t split_kv;
+    uint32_t k_num;
+    uint32_t ne3;
+    float scale;
+};
+static_assert(sizeof(vk_fadq_push_constants) <= 128, "sizeof(vk_fadq_push_constants) must be <= 128");
+
 struct vk_xe_fa_push_constants {
     uint32_t neq1;
     uint32_t neq2;

@@ -1,0 +1,325 @@
+#version 450
+
+// top3-hillclimb: single-pass split-K flash decoding for a few query rows over long K/V caches stored as f16, q8_0 or
+// q4_0. One workgroup = one KV head x one split of the positions; NSG subgroups walk the split's tiles of TILE positions.
+// A lane holds 8 dimensions of every row ("chunks" c = lane + 16 i): Q.K partial dots are summed over the lanes with a
+// transposing reduction (lane l ends with the score of position l of the tile), P.V accumulates per lane.
+// K/V are read straight from the cache in their stored format (no f16 staging), so the pass streams ~bytes(K)+bytes(V).
+// Output: the split-K partials (unnormalized O, L = sum exp(s - M), M) in the layout of flash_attn_split_k_reduce.comp,
+// which applies the sinks and normalizes.
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (constant_id = 0) const uint WG = 64;    // NSG * 16
+layout (constant_id = 1) const uint D = 128;    // HSK == HSV, multiple of 128
+layout (constant_id = 2) const uint G = 3;      // query heads per KV head
+layout (constant_id = 3) const uint T = 1;      // query tokens (rows per head)
+layout (constant_id = 4) const uint RS = 3;     // query rows per subgroup
+layout (constant_id = 5) const uint RG = 1;     // row groups: subgroup sg takes rows [(sg % RG) * RS, + RS) of the G*T
+layout (constant_id = 6) const uint PS = 4;     // subgroups walking the positions for one row group (NSG / RG): a plain spec
+                                                // constant, a derived one (NSG / RG) left loops rolled in ANV (q8_0 2.9 -> 3.8 ms)
+
+#ifndef TILE
+#define TILE 16                     // positions per subgroup step: 16 or 8
+#endif
+
+const uint SG = 16;
+const uint NSG = WG / SG;
+const uint NCH = D / 128;           // 8-dim chunks per lane
+const uint R = G * T;               // query rows per KV head
+const uint LPP = SG / TILE;         // lanes holding the same position after the reduction (1 or 2)
+
+layout (binding = 0) readonly buffer Q {float data_q[];};
+layout (binding = 1) readonly buffer K {uint data_k[];};
+layout (binding = 2) readonly buffer V {uint data_v[];};
+layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 4) writeonly buffer O {float data_o[];};
+
+layout (push_constant) uniform parameter {
+    uint KV;
+    uint n_head;    // query heads (ne1 of the result)
+    uint n_tok;     // query tokens (ne2 of the result)
+    uint nem1, nem2, nem3;
+    uint nbq1, nbq2, nbq3;  // in floats
+    uint nbk1, nbk2, nbk3;  // in bytes
+    uint nbv1, nbv2, nbv3;  // in bytes
+    uint nbm1, nbm2, nbm3;  // in halfs
+    uint q3_per_k3;
+    uint split_kv;
+    uint k_num;
+    uint ne3;
+    float scale;
+} p;
+
+// the dimension of element j (0..7) of chunk c in the type's natural order
+uint dim_f16(const uint c, const uint j) { return 8 * c + j; }
+uint dim_q4(const uint c, const uint j) { return 32 * (c >> 2) + 4 * (c & 3) + (j < 4 ? j : 12 + j); }
+
+#if defined(KT_Q4_0)
+#define KDIM dim_q4
+#else
+#define KDIM dim_f16
+#endif
+#if defined(VT_Q4_0)
+#define VDIM dim_q4
+#else
+#define VDIM dim_f16
+#endif
+
+float half_of(const uint w, const uint byte_off) {
+    const vec2 h = unpackHalf2x16(w);
+    return (byte_off & 2) != 0 ? h.y : h.x;
+}
+
+// 8 values of chunk c of the row starting at byte `row` (4-byte aligned), scaled (d: the block scale, 1 for f16).
+// NB: factoring d and the q4_0 offset out of the inner loops (fewer ALU ops) measured slower on Xe3 (q8_0 128K pass
+// 2.86 -> 4.38 ms, 159 -> 190 GRF): keep the dequantized values.
+#define DEFINE_LOAD(NAME, BUF, IS_F16, IS_Q8, IS_Q4)                                                         \
+void NAME(const uint row, const uint c, out float x[8], out float d) {                                       \
+    if (IS_F16) {                                                                                            \
+        const uint wi = (row >> 2) + 4 * c;                                                                  \
+        [[unroll]] for (uint i = 0; i < 4; ++i) {                                                            \
+            const vec2 h = unpackHalf2x16(BUF[wi + i]);                                                      \
+            x[2 * i] = h.x; x[2 * i + 1] = h.y;                                                              \
+        }                                                                                                    \
+        d = 1.0;                                                                                             \
+    } else if (IS_Q8) {                                                                                      \
+        const uint soff = row + 34 * (c >> 2);                                                               \
+        d = half_of(BUF[soff >> 2], soff);                                                                   \
+        const uint qoff = soff + 2 + 8 * (c & 3);                                                            \
+        const uint wi = qoff >> 2;                                                                           \
+        const bool mis = (qoff & 2) != 0;                                                                    \
+        const uint w0 = BUF[wi];                                                                             \
+        const uint w1 = BUF[wi + 1];                                                                         \
+        const uint w2 = mis ? BUF[wi + 2] : 0u;                                                              \
+        const uint q0 = mis ? ((w0 >> 16) | (w1 << 16)) : w0;                                                \
+        const uint q1 = mis ? ((w1 >> 16) | (w2 << 16)) : w1;                                                \
+        [[unroll]] for (uint i = 0; i < 4; ++i) {                                                            \
+            x[i]     = float(bitfieldExtract(int(q0), int(8 * i), 8)) * d;                                   \
+            x[4 + i] = float(bitfieldExtract(int(q1), int(8 * i), 8)) * d;                                   \
+        }                                                                                                    \
+    } else {                                                                                                 \
+        const uint soff = row + 18 * (c >> 2);                                                               \
+        d = half_of(BUF[soff >> 2], soff);                                                                   \
+        const uint qoff = soff + 2 + 4 * (c & 3);                                                            \
+        const uint wi = qoff >> 2;                                                                           \
+        const bool mis = (qoff & 2) != 0;                                                                    \
+        const uint w0 = BUF[wi];                                                                             \
+        const uint w1 = mis ? BUF[wi + 1] : 0u;                                                              \
+        const uint q = mis ? ((w0 >> 16) | (w1 << 16)) : w0;                                                 \
+        [[unroll]] for (uint i = 0; i < 4; ++i) {                                                            \
+            x[i]     = (float(bitfieldExtract(q, int(8 * i), 4)) - 8.0) * d;                                 \
+            x[4 + i] = (float(bitfieldExtract(q, int(8 * i + 4), 4)) - 8.0) * d;                             \
+        }                                                                                                    \
+    }                                                                                                        \
+}
+
+#if defined(KT_Q8_0)
+DEFINE_LOAD(load_k, data_k, false, true, false)
+#elif defined(KT_Q4_0)
+DEFINE_LOAD(load_k, data_k, false, false, true)
+#else
+DEFINE_LOAD(load_k, data_k, true, false, false)
+#endif
+#if defined(VT_Q8_0)
+DEFINE_LOAD(load_v, data_v, false, true, false)
+#elif defined(VT_Q4_0)
+DEFINE_LOAD(load_v, data_v, false, false, true)
+#else
+DEFINE_LOAD(load_v, data_v, true, false, false)
+#endif
+
+shared float sh_m[NSG * RS];
+shared float sh_l[NSG * RS];
+shared float sh_o[NSG * RS * D];
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint rg = sg % RG;
+    const uint ps = sg / RG;
+    const uint kvh = gl_WorkGroupID.x;
+    const uint split = gl_WorkGroupID.y;
+    const uint iq3 = gl_WorkGroupID.z;
+    const uint ik3 = iq3 / p.q3_per_k3;
+    const float NEG_BIG = uintBitsToFloat(0xFEFFFFFF);  // -FLT_MAX/2: exp(-inf - NEG_BIG) = 0, never NaN
+
+    // this subgroup's rows (a row past R repeats the last one; its results are not written)
+    float q[RS][NCH][8];
+    uint moff[RS];
+    [[unroll]] for (uint i = 0; i < RS; ++i) {
+        const uint r = min(rg * RS + i, R - 1);
+        const uint t = min(r / G, p.n_tok - 1);
+        const uint h = kvh * G + r % G;
+        const uint qb = t * p.nbq1 + h * p.nbq2 + iq3 * p.nbq3;
+        [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+            const uint c = lane + 16 * ch;
+            [[unroll]] for (uint j = 0; j < 8; ++j) {
+                q[i][ch][j] = data_q[qb + KDIM(c, j)] * p.scale;
+            }
+        }
+    }
+    // NB: a separate loop: computing moff inside the Q loop above left that loop rolled in ANV (dynamically indexed
+    // q registers: q8_0 128K pass 2.9 -> 3.7 ms)
+    [[unroll]] for (uint i = 0; i < RS; ++i) {
+        const uint r = min(rg * RS + i, R - 1);
+        const uint t = min(r / G, p.n_tok - 1);
+        const uint h = kvh * G + r % G;
+        moff[i] = (iq3 % p.nem3) * p.nbm3 + (h % p.nem2) * p.nbm2 + min(t, p.nem1 - 1) * p.nbm1;
+    }
+
+    float m[RS], l[RS];
+    float o[RS][NCH][8];
+    [[unroll]] for (uint i = 0; i < RS; ++i) {
+        m[i] = NEG_BIG;
+        l[i] = 0.0;
+        [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+            [[unroll]] for (uint j = 0; j < 8; ++j) {
+                o[i][ch][j] = 0.0;
+            }
+        }
+    }
+
+    const uint s0 = split * p.split_kv;
+    const uint s1 = min(p.KV, s0 + p.split_kv);
+    const uint kbase = ik3 * p.nbk3 + kvh * p.nbk2;
+    const uint vbase = ik3 * p.nbv3 + kvh * p.nbv2;
+
+    for (uint t0 = s0 + ps * TILE; t0 < s1; t0 += PS * TILE) {
+        // Q.K partial dots of this lane's dimensions
+        float part[TILE][RS];
+        [[unroll]] for (uint j = 0; j < TILE; ++j) {
+            const uint pos = min(t0 + j, p.KV - 1);
+            [[unroll]] for (uint i = 0; i < RS; ++i) {
+                part[j][i] = 0.0;
+            }
+            [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+                float kx[8];
+                float kd;   // unused: the values are scaled
+                load_k(kbase + pos * p.nbk1, lane + 16 * ch, kx, kd);
+                [[unroll]] for (uint i = 0; i < RS; ++i) {
+                    [[unroll]] for (uint e = 0; e < 8; ++e) {
+                        part[j][i] = fma(q[i][ch][e], kx[e], part[j][i]);
+                    }
+                }
+            }
+        }
+
+        // transposing reduction over the 16 lanes: lane l ends with the score of position l / LPP
+        float s[RS];
+        [[unroll]] for (uint i = 0; i < RS; ++i) {
+            float v[TILE];
+            [[unroll]] for (uint j = 0; j < TILE; ++j) {
+                v[j] = part[j][i];
+            }
+            uint n = TILE;
+            [[unroll]] for (uint msk = 8; msk >= 1; msk >>= 1) {
+                if (n > 1) {
+                    const uint half_n = n / 2;
+                    const bool upper = (lane & msk) != 0;
+                    [[unroll]] for (uint j = 0; j < half_n; ++j) {
+                        const float send = upper ? v[j] : v[j + half_n];
+                        const float keep = upper ? v[j + half_n] : v[j];
+                        v[j] = keep + subgroupShuffleXor(send, msk);
+                    }
+                    n = half_n;
+                } else {
+                    v[0] += subgroupShuffleXor(v[0], msk);
+                }
+            }
+            s[i] = v[0];
+        }
+
+        const uint mypos = t0 + lane / LPP;
+        const bool valid = mypos < s1;
+        float pr[RS];
+        [[unroll]] for (uint i = 0; i < RS; ++i) {
+            const float sv = valid ? s[i] + float(data_m[moff[i] + min(mypos, p.KV - 1)]) : uintBitsToFloat(0xFF800000);
+            const float mnew = max(m[i], subgroupMax(sv));
+            const float corr = exp(m[i] - mnew);
+            pr[i] = exp(sv - mnew);
+            l[i] = l[i] * corr + ((lane % LPP) == 0 ? pr[i] : 0.0);
+            m[i] = mnew;
+            [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+                [[unroll]] for (uint e = 0; e < 8; ++e) {
+                    o[i][ch][e] *= corr;
+                }
+            }
+        }
+
+        // P.V
+        [[unroll]] for (uint j = 0; j < TILE; ++j) {
+            const uint pos = min(t0 + j, p.KV - 1);
+            float pj[RS];
+            [[unroll]] for (uint i = 0; i < RS; ++i) {
+                pj[i] = subgroupShuffle(pr[i], j * LPP);
+            }
+            [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+                float vx[8];
+                float vd;
+                load_v(vbase + pos * p.nbv1, lane + 16 * ch, vx, vd);
+                [[unroll]] for (uint i = 0; i < RS; ++i) {
+                    const float pd = pj[i];
+                    [[unroll]] for (uint e = 0; e < 8; ++e) {
+                        o[i][ch][e] = fma(pd, vx[e], o[i][ch][e]);
+                    }
+                }
+            }
+        }
+    }
+
+    // combine the position subgroups of each row group, write this split's partials
+    [[unroll]] for (uint i = 0; i < RS; ++i) {
+        const float ls = subgroupAdd(l[i]);
+        if (lane == 0) {
+            sh_m[sg * RS + i] = m[i];
+            sh_l[sg * RS + i] = ls;
+        }
+        [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+            const uint c = lane + 16 * ch;
+            [[unroll]] for (uint e = 0; e < 8; ++e) {
+                sh_o[(sg * RS + i) * D + VDIM(c, e)] = o[i][ch][e];
+            }
+        }
+    }
+    barrier();
+
+    const uint tid = gl_LocalInvocationID.x;
+    for (uint idx = tid; idx < R * D; idx += WG) {
+        const uint r = idx / D;
+        const uint d = idx % D;
+        const uint t = r / G;
+        if (t >= p.n_tok) {
+            continue;
+        }
+        const uint h = kvh * G + r % G;
+        const uint rg2 = r / RS;
+        const uint i2 = r % RS;
+        float mx = NEG_BIG;
+        [[unroll]] for (uint ps2 = 0; ps2 < PS; ++ps2) {
+            mx = max(mx, sh_m[(ps2 * RG + rg2) * RS + i2]);
+        }
+        float acc = 0.0;
+        float ls = 0.0;
+        [[unroll]] for (uint ps2 = 0; ps2 < PS; ++ps2) {
+            const uint sl = (ps2 * RG + rg2) * RS + i2;
+            const float f = exp(sh_m[sl] - mx);
+            acc += f * sh_o[sl * D + d];
+            ls += f * sh_l[sl];
+        }
+        const uint row = split + p.k_num * (t + p.n_tok * iq3);
+        data_o[D * p.n_head * row + D * h + d] = acc;
+        if (d == 0) {
+            const uint lm = D * p.n_head * p.n_tok * p.ne3 * p.k_num + p.n_head * 2 * row + h;
+            data_o[lm] = ls;
+            data_o[lm + p.n_head] = mx;
+        }
+    }
+}

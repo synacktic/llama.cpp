@@ -3547,6 +3547,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q4_0], "dequant_q4_0_transpose", dequant_q4_0_transpose_len, dequant_q4_0_transpose_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -3630,6 +3631,26 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_matmul_split_k_reduce, "split_k_reduce", split_k_reduce_len, split_k_reduce_data, "main", 2, 2 * sizeof(uint32_t), {256 * 4, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_matmul_stream_k_fixup, "stream_k_fixup", stream_k_fixup_len, stream_k_fixup_data, "main", 2, sizeof(vk_mat_mat_stream_k_fixup_push_constants), {1, 32, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_flash_attn_split_k_reduce, "fa_split_k_reduce", fa_split_k_reduce_len, fa_split_k_reduce_data, "main", 3, sizeof(vk_op_flash_attn_split_k_reduce_push_constants), {1, device->subgroup_size, 1}, {device->subgroup_size}, 1, true);
+
+    // top3-hillclimb: single-pass split-K decode over f16 / q8_0 / q4_0 K/V
+    for (auto & it : device->pipeline_fa_dec_kq) {
+        const vk_fadq_pipeline_state & st = it.first;
+        const void * spv = nullptr;
+        size_t spv_len = 0;
+#define FADQ_CASE(KT, VT, KN, VN, TL) \
+        if (st.kt == KT && st.vt == VT && st.tile == TL) { spv = fa_dec_kq_##KN##_##VN##_t##TL##_data; spv_len = fa_dec_kq_##KN##_##VN##_t##TL##_len; }
+        FADQ_CASE(GGML_TYPE_F16,  GGML_TYPE_F16,  f16,  f16,  16) FADQ_CASE(GGML_TYPE_F16,  GGML_TYPE_F16,  f16,  f16,  8)
+        FADQ_CASE(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, q8_0, q8_0, 16) FADQ_CASE(GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, q8_0, q8_0, 8)
+        FADQ_CASE(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, q4_0, q4_0, 16) FADQ_CASE(GGML_TYPE_Q4_0, GGML_TYPE_Q4_0, q4_0, q4_0, 8)
+        FADQ_CASE(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, q8_0, q4_0, 16) FADQ_CASE(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, q8_0, q4_0, 8)
+#undef FADQ_CASE
+        GGML_ASSERT(spv != nullptr);
+        const std::string name = std::string("fa_dec_kq_") + ggml_type_name(st.kt) + "_" + ggml_type_name(st.vt) + "_d" + std::to_string(st.D) +
+                                 "_g" + std::to_string(st.G) + "_t" + std::to_string(st.T) + "_tile" + std::to_string(st.tile) + "_sg" + std::to_string(st.nsg) +
+                                 "_rs" + std::to_string(st.rs) + "_rg" + std::to_string(st.rg);
+        ggml_vk_create_pipeline2(device, it.second, name, spv_len, spv, "main", 5, sizeof(vk_fadq_push_constants), {1, 1, 1},
+                                 {st.nsg * 16, st.D, st.G, st.T, st.rs, st.rg, st.nsg / st.rg}, 1, true, true, 16);
+    }
 
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     if (device->xe_fa_support) {
@@ -9238,6 +9259,120 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     assert(dst->type == GGML_TYPE_F32);
     assert(q->type == GGML_TYPE_F32);
+
+    // top3-hillclimb: a few query rows over a long f16 / q8_0 / q4_0 cache -> one split-K pass that reads K/V in their stored
+    // format (flash_attn_decode_kq.comp) + the split-K reduce (sinks, normalization).
+    // GGML_VK_FADQ=0 off, =1 on (default: quantized K/V, and f16 K/V without row groups), =2 also every f16 shape,
+    // GGML_VK_FADQ=3 quantized K/V only. GGML_VK_FADQ_SPLIT positions per split,
+    // GGML_VK_FADQ_SG subgroups per workgroup, GGML_VK_FADQ_MIN_KV shortest cache.
+    {
+        static const int fadq_mode = getenv("GGML_VK_FADQ") ? atoi(getenv("GGML_VK_FADQ")) : 1;
+        static const uint32_t fadq_split = getenv("GGML_VK_FADQ_SPLIT") ? (uint32_t) std::max(16, atoi(getenv("GGML_VK_FADQ_SPLIT"))) : 1024;
+        static const uint32_t fadq_nsg = getenv("GGML_VK_FADQ_SG") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_SG"))) : 4;
+        static const uint32_t fadq_min_kv = getenv("GGML_VK_FADQ_MIN_KV") ? (uint32_t) atoi(getenv("GGML_VK_FADQ_MIN_KV")) : 2048;
+        float fscale = 1.0f, fmax_bias = 0.0f, fsoftcap = 0.0f;
+        memcpy(&fscale,    (const float *) dst->op_params + 0, sizeof(float));
+        memcpy(&fmax_bias, (const float *) dst->op_params + 1, sizeof(float));
+        memcpy(&fsoftcap,  (const float *) dst->op_params + 2, sizeof(float));
+        auto fadq_type_ok = [](ggml_type t) { return t == GGML_TYPE_F16 || t == GGML_TYPE_Q8_0 || t == GGML_TYPE_Q4_0; };
+        auto fadq_aligned = [&](const ggml_tensor * t) {
+            return (t->nb[1] % 4) == 0 && (t->nb[2] % 4) == 0 && (t->nb[3] % 4) == 0 && get_misalign_bytes(ctx, t) == 0;
+        };
+        const bool kv_pair_ok = (k->type == v->type && fadq_type_ok(k->type)) || (k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q4_0);
+        const bool any_quant = k->type != GGML_TYPE_F16 || v->type != GGML_TYPE_F16;
+        const uint32_t G = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0;
+        const uint32_t R = G * (uint32_t) neq1;
+        const uint32_t D = (uint32_t) HSK;
+        // rows x 8-dim chunks per lane are bounded (registers): more rows go to more subgroups (row groups) that read the same
+        // K/V (cache hits); the remaining subgroups of the workgroup split the positions
+        static const uint32_t fadq_rmax = getenv("GGML_VK_FADQ_RMAX") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_RMAX"))) : 8;
+        const uint32_t NCH = std::max(1u, D / 128);
+        const uint32_t RG = std::max(1u, CEIL_DIV(R * NCH, fadq_rmax));
+        const uint32_t RS = std::max(1u, CEIL_DIV(R, RG));
+        const uint32_t PS = std::max(1u, fadq_nsg / RG);
+        const uint32_t nsg = RG * PS;
+        static const uint32_t fadq_tile = getenv("GGML_VK_FADQ_TILE") ? (uint32_t) atoi(getenv("GGML_VK_FADQ_TILE")) : 0;
+        // tile 8 measured >= 16 for every type at 1 row (128 vs 159 GRF on Xe3)
+        const uint32_t tile = fadq_tile == 8 || fadq_tile == 16 ? fadq_tile : 8;
+        // f16 K/V: only where one subgroup holds all the query rows (RG == 1: inkling2 decode/verify, f16 128K pass 6.3 -> 4.9 ms);
+        // with row groups (head size 256 x 8 query heads) the Xe coopmat decode is faster on f16 (3.3 vs 3.7 ms, 4 rows 5.4 vs 15.5)
+        const bool fadq_f16_ok = fadq_mode == 2 || (fadq_mode == 1 && RG == 1);
+        const bool fadq = fadq_mode > 0 && (any_quant || fadq_f16_ok) && kv_pair_ok && ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                          HSK == HSV && HSK % 128 == 0 && G >= 1 && (uint64_t) G * nek2 == (uint64_t) neq2 && nek2 == nev2 &&
+                          RG <= 16 && neq3 % nek3 == 0 && nek3 == nev3 &&
+                          mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] >= KV &&
+                          fmax_bias == 0.0f && fsoftcap == 0.0f && KV >= fadq_min_kv &&
+                          (mask->nb[1] % 2) == 0 && get_misalign_bytes(ctx, mask) == 0 && get_misalign_bytes(ctx, q) == 0 &&
+                          (nbq1 | nbq2 | nbq3) % 4 == 0 &&
+                          fadq_aligned(k) && fadq_aligned(v) &&
+                          (!sinks || (sinks->type == GGML_TYPE_F32 && get_misalign_bytes(ctx, sinks) == 0));
+        if (fadq) {
+            const vk_fadq_pipeline_state st = { D, G, (uint32_t) neq1, k->type, v->type, tile, nsg, RS, RG };
+            vk_pipeline pipeline;
+            {
+                std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
+                auto & pipelines = ctx->device->pipeline_fa_dec_kq;
+                auto it = pipelines.find(st);
+                if (it != pipelines.end()) {
+                    pipeline = it->second;
+                } else {
+                    pipelines[st] = pipeline = std::make_shared<vk_pipeline_struct>();
+                }
+            }
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
+
+            const uint32_t chunk = 16 * PS;
+            // splits of up to GGML_VK_FADQ_SPLIT positions, smaller for short caches so that ~GGML_VK_FADQ_WGS workgroups run
+            static const uint32_t fadq_wgs = getenv("GGML_VK_FADQ_WGS") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_WGS"))) : 128;
+            const uint32_t per_wg = CEIL_DIV((uint64_t) KV * nek2 * neq3, fadq_wgs);
+            const uint32_t split_kv = CEIL_DIV(std::min<uint32_t>(fadq_split, std::max<uint32_t>(per_wg, chunk)), chunk) * chunk;
+            const uint32_t k_num = CEIL_DIV(KV, split_kv);
+            const uint64_t split_k_size = (HSV * ne1 * sizeof(float) + ne1 * sizeof(float) * 2) * (uint64_t) k_num * ne2 * ne3;
+            GGML_ASSERT(split_k_size <= ctx->device->properties.limits.maxStorageBufferRange);
+            if (ctx->prealloc_size_split_k < split_k_size) {
+                ctx->prealloc_size_split_k = split_k_size;
+                ggml_vk_preallocate_buffers(ctx, subctx);
+            }
+            if (ctx->prealloc_split_k_need_sync) {
+                ggml_vk_sync_buffers(ctx, subctx);
+            }
+            static const bool fa_trace_q = getenv("GGML_VK_FA_TRACE") != nullptr;
+            if (fa_trace_q) {
+                static std::set<std::string> seen;
+                const std::string key = std::to_string(neq1) + "x" + std::to_string(KV) + " " + ggml_type_name(k->type) + "/" +
+                                        ggml_type_name(v->type) + " fadq splits=" + std::to_string(k_num) + " rs=" + std::to_string(RS) +
+                                        " rg=" + std::to_string(RG) + " sg=" + std::to_string(nsg) + " tile=" + std::to_string(tile) +
+                                        " nem2=" + std::to_string(nem2);
+                if (seen.insert(key).second) {
+                    fprintf(stderr, "ggml_vk_flash_attn: %s\n", key.c_str());
+                }
+            }
+            const vk_fadq_push_constants pc = {
+                KV, (uint32_t) neq2, (uint32_t) neq1,
+                nem1, nem2, nem3,
+                (uint32_t)(nbq1 / 4), (uint32_t)(nbq2 / 4), (uint32_t)(nbq3 / 4),
+                (uint32_t) nbk1, (uint32_t) nbk2, (uint32_t) nbk3,
+                (uint32_t) nbv1, (uint32_t) nbv2, (uint32_t) nbv3,
+                (uint32_t)(mask->nb[1] / 2), (uint32_t)(mask->nb[2] / 2), (uint32_t)(mask->nb[3] / 2),
+                (uint32_t)(neq3 / nek3), split_kv, k_num, (uint32_t) neq3, fscale,
+            };
+            vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+            vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q);
+            vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                { q_buf, ggml_vk_tensor_subbuffer(ctx, k), ggml_vk_tensor_subbuffer(ctx, v), ggml_vk_tensor_subbuffer(ctx, mask), split_k_buf },
+                pc, { (uint32_t) nek2, k_num, (uint32_t) neq3 });
+            ggml_vk_sync_buffers(ctx, subctx);
+            const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t) ne1, (uint32_t) ne2, (uint32_t) ne3, k_num, (sinks != nullptr) };
+            ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                { split_k_buf, sinks_buf, ggml_vk_tensor_subbuffer(ctx, dst) },
+                pc2, { (uint32_t) ne1, HSV, (uint32_t)(ne2 * ne3) });
+            ctx->prealloc_split_k_need_sync = true;
+            return;
+        }
+    }
+
     uint32_t gqa_ratio = 1;
     uint32_t qk_ratio = neq2 / nek2;
     uint32_t workgroups_x = (uint32_t)neq1;

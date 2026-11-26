@@ -841,7 +841,7 @@ void process_shaders() {
             string_to_spv("dequant_" + tname, "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}}));
         }
         // Fused dequant+transpose variant for FA quant-KV (per-head-contiguous f16 scratch).
-        if (tname == "q8_0") {
+        if (tname == "q8_0" || tname == "q4_0") {
             string_to_spv("dequant_" + tname + "_transpose", "dequant_" + tname + ".comp", merge_maps(base_dict, {{data_a_key, "1"}, {"D_TYPE", "float16_t"}, {"DEQUANT_TRANSPOSE", "1"}}));
         }
 
@@ -955,6 +955,18 @@ void process_shaders() {
     string_to_spv("fa_split_k_reduce", "flash_attn_split_k_reduce.comp", {});
 
     string_to_spv("fa_mask_opt", "flash_attn_mask_opt.comp", {});
+
+    // top3-hillclimb: single-pass split-K decode over f16 / q8_0 / q4_0 K/V (flash_attn_decode_kq.comp)
+    for (const auto & kv : std::vector<std::pair<std::string, std::string>>{{"f16", "f16"}, {"q8_0", "q8_0"}, {"q4_0", "q4_0"}, {"q8_0", "q4_0"}}) {
+        for (const char * tile : {"16", "8"}) {
+            std::map<std::string, std::string> defs = {{"TILE", tile}};
+            if (kv.first == "q8_0") defs["KT_Q8_0"] = "1";
+            if (kv.first == "q4_0") defs["KT_Q4_0"] = "1";
+            if (kv.second == "q8_0") defs["VT_Q8_0"] = "1";
+            if (kv.second == "q4_0") defs["VT_Q4_0"] = "1";
+            string_to_spv("fa_dec_kq_" + kv.first + "_" + kv.second + "_t" + tile, "flash_attn_decode_kq.comp", defs);
+        }
+    }
 
 #if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
     string_to_spv("fa_decode_ph1", "flash_attn_decode_phase_1.comp", {}, true, true, false, false);
