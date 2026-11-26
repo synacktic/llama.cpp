@@ -2507,7 +2507,7 @@ struct test_conv_step : public test_case {
 };
 
 // GGML_OP_DEPTH_MIX (inkling2 attention over depth)
-struct test_depth_mix : public test_case {
+struct test_depth_mix_op : public test_case {
     const int64_t n;
     const int64_t k;  // stacked states (0: none)
     const int64_t nq;
@@ -2517,7 +2517,7 @@ struct test_depth_mix : public test_case {
         return VARS_TO_STR4(n, k, nq, n_tokens);
     }
 
-    test_depth_mix(int64_t n = 2304, int64_t k = 4, int64_t nq = 1, int64_t n_tokens = 1)
+    test_depth_mix_op(int64_t n = 2304, int64_t k = 4, int64_t nq = 1, int64_t n_tokens = 1)
         : n(n), k(k), nq(nq), n_tokens(n_tokens) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
@@ -2545,7 +2545,7 @@ struct test_depth_mix : public test_case {
 };
 
 // GGML_OP_GLU (SITU, split): beta*tanh(a/beta)*sigmoid(a) * lb*tanh(b/lb)
-struct test_situ : public test_case {
+struct test_situ_op : public test_case {
     const ggml_type type;
     const std::array<int64_t, 4> ne_a;
     int v; // view (1 : non-contiguous a)
@@ -2556,7 +2556,7 @@ struct test_situ : public test_case {
         return VARS_TO_STR5(type, ne_a, v, beta, lb);
     }
 
-    test_situ(ggml_type type = GGML_TYPE_F32,
+    test_situ_op(ggml_type type = GGML_TYPE_F32,
               std::array<int64_t, 4> ne_a = {128, 2, 2, 2},
               int v = 0,
               float beta = 4.0f,
@@ -12410,17 +12410,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int64_t k : {0, 1, 4, 7}) {
         for (int64_t nq : {1, 3, 4}) {
-            test_cases.emplace_back(new test_depth_mix(2304, k, nq, 1));
-            test_cases.emplace_back(new test_depth_mix(256, k, nq, 7));
-            test_cases.emplace_back(new test_depth_mix(255, k, nq, 3)); // scalar path
+            test_cases.emplace_back(new test_depth_mix_op(2304, k, nq, 1));
+            test_cases.emplace_back(new test_depth_mix_op(256, k, nq, 7));
+            test_cases.emplace_back(new test_depth_mix_op(255, k, nq, 3)); // scalar path
         }
     }
 
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {
         for (int v : {0, 1}) {
             for (float lb : {0.0f, 25.0f}) {
-                test_cases.emplace_back(new test_situ(type, { 128, 2, 2, 2 }, v, 4.0f, lb));
-                test_cases.emplace_back(new test_situ(type, { 5, 7, 11, 13 }, v, 4.0f, lb));
+                test_cases.emplace_back(new test_situ_op(type, { 128, 2, 2, 2 }, v, 4.0f, lb));
+                test_cases.emplace_back(new test_situ_op(type, { 5, 7, 11, 13 }, v, 4.0f, lb));
             }
         }
     }
