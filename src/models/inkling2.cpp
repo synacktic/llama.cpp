@@ -579,18 +579,49 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             // the attention's mask type (was get_rows -> cont -> add -> cast over [n_kv, n_tokens, n_head] in f32)
             ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur);                                    // [n_rel, n_head, T]
             const auto & mask_in = is_swa ? attn->self_attn_mask_swa.raw : attn->self_attn_mask.raw;  // [n_kv, T, 1, 1]
-            ggml_tensor * kq_mask = ggml_rel_mask(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3), rel_pos, mask_in,
-                    ggml_reshape_2d(ctx0, sinks, n_head, n_tokens), cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32);
-            cb(kq_mask, "kq_mask_rel_pos", il);
+            const ggml_type mask_type = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+            ggml_tensor * sinks_t = ggml_reshape_2d(ctx0, sinks, n_head, n_tokens);
 
             ggml_tensor *& zero = zero_sinks[n_head];
             if (!zero) {
                 zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
             }
-            cur = build_attn(inp,
-                    nullptr, nullptr, nullptr,
-                    Qcur, Kcur, Vcur, kq_mask, zero,
-                    hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head), il, true);
+            const float kq_scale = hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head);
+
+            // the per-head mask is n_kv x T x n_head: past ~3 GB (a 1024-token ubatch beyond ~65K of context) it no longer
+            // fits one GPU buffer and the op falls back to the CPU, so the queries go through the attention in chunks
+            // (the K/V of the whole ubatch are stored by the first chunk). LLAMA_INK_MASK_MAX_MB overrides the 3072 MB cap.
+            static const int64_t mask_max = (getenv("LLAMA_INK_MASK_MAX_MB") ? atoll(getenv("LLAMA_INK_MASK_MAX_MB")) : 3072) << 20;
+            const int64_t mask_row = n_kv * n_head * (int64_t) ggml_type_size(mask_type);
+            // equal chunks (each one re-reads the whole cache, so no small tail chunk)
+            int64_t chunk = n_tokens;
+            if (mask_row * n_tokens > mask_max) {
+                const int64_t n_chunks = (mask_row * n_tokens + mask_max - 1) / mask_max;
+                chunk = std::max<int64_t>(32, ((n_tokens + n_chunks - 1) / n_chunks + 31) / 32 * 32);
+            }
+
+            cur = nullptr;
+            for (int64_t t0 = 0; t0 < n_tokens; t0 += chunk) {
+                const int64_t nt = std::min(chunk, n_tokens - t0);
+                ggml_tensor * table_c = nt == n_tokens ? table :
+                    ggml_view_3d(ctx0, table, table->ne[0], table->ne[1], nt, table->nb[1], table->nb[2], t0*table->nb[2]);
+                ggml_tensor * rel_c   = nt == n_tokens ? rel_pos :
+                    ggml_view_2d(ctx0, rel_pos, n_kv, nt, rel_pos->nb[1], t0*rel_pos->nb[1]);
+                ggml_tensor * mask_c  = nt == n_tokens ? mask_in :
+                    ggml_view_2d(ctx0, mask_in, n_kv, nt, mask_in->nb[1], t0*mask_in->nb[1]);
+                ggml_tensor * sinks_c = nt == n_tokens ? sinks_t :
+                    ggml_view_2d(ctx0, sinks_t, n_head, nt, sinks_t->nb[1], t0*sinks_t->nb[1]);
+                ggml_tensor * q_c     = nt == n_tokens ? Qcur :
+                    ggml_view_3d(ctx0, Qcur, Qcur->ne[0], Qcur->ne[1], nt, Qcur->nb[1], Qcur->nb[2], t0*Qcur->nb[2]);
+
+                ggml_tensor * kq_mask = ggml_rel_mask(ctx0, ggml_permute(ctx0, table_c, 1, 0, 2, 3), rel_c, mask_c, sinks_c, mask_type);
+                cb(kq_mask, "kq_mask_rel_pos", il);
+
+                ggml_tensor * out = build_attn(inp,
+                        nullptr, nullptr, nullptr,
+                        q_c, t0 == 0 ? Kcur : nullptr, t0 == 0 ? Vcur : nullptr, kq_mask, zero, kq_scale, il, true);
+                cur = cur ? ggml_concat(ctx0, cur, out, 1) : out;
+            }
         } else {
             ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur);
             table = ggml_sub(ctx0, table, ggml_reshape_3d(ctx0, sinks, 1, n_head, n_tokens));
