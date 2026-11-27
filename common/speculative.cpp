@@ -1387,6 +1387,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
     std::vector<float>        block_state;
     std::vector<std::mt19937> draw_rng;
     std::vector<int64_t>      draw_seed; // the seed each generator was last seeded with (-1: reseed)
+    std::vector<float>        ema_acc;
+    std::vector<int32_t>      last_draft_n;
+    std::vector<int32_t>      skip_rem;
+    std::vector<int32_t>      skip_len;
+    std::vector<llama_pos>    last_pos0;
 
     common_speculative_impl_draft_dspark(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DSPARK)
@@ -1411,6 +1416,11 @@ struct common_speculative_impl_draft_dspark final : public common_speculative_im
             draw_rng.resize(n_seq);
             draw_seed.assign(n_seq, -1);
         }
+        ema_acc.assign(n_seq, 0.75f);
+        last_draft_n.assign(n_seq, 0);
+        skip_rem.assign(n_seq, 0);
+        skip_len.assign(n_seq, 0);
+        last_pos0.assign(n_seq, 0);
 
         if (this->params.p_min > 0.0f) {
             char buf[16] = {};
@@ -1468,11 +1478,50 @@ protected:
 public:
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         // the markov context draws: reseed per request rather than per round, or two identical requests differ
-        if (has_markov_context && seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
-            draw_seed[seq_id] = -1;
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            if (has_markov_context) {
+                draw_seed[seq_id] = -1;
+            }
+            ema_acc[seq_id] = 0.75f;
+            last_draft_n[seq_id] = 0;
+            skip_rem[seq_id] = 0;
+            skip_len[seq_id] = 0;
+            last_pos0[seq_id] = 0;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        static const char * adapt_min_env = getenv("LLAMA_DSPARK_ADAPT_MIN");
+        const float adapt_min = adapt_min_env ? (float) atof(adapt_min_env) : (has_markov_context ? 0.50f : 0.0f);
+        if (adapt_min <= 0.0f || is_other) {
+            last_draft_n[seq_id] = 0;
+            return;
+        }
+        const int32_t dn = last_draft_n[seq_id];
+        last_draft_n[seq_id] = 0;
+        if (dn <= 0) {
+            return;
+        }
+        const float rate = std::min(1.0f, (float) n_accepted / (float) dn);
+        // Lower threshold at deep context where KV cache amortization makes smaller acceptance profitable
+        const float thresh = last_pos0[seq_id] >= 32768 ? adapt_min * 0.65f : adapt_min;
+        if (skip_len[seq_id] > 0 && rate > thresh) {
+            ema_acc[seq_id] = std::max(ema_acc[seq_id], 0.5f * (ema_acc[seq_id] + rate));
+        } else {
+            ema_acc[seq_id] = 0.75f * ema_acc[seq_id] + 0.25f * rate;
+        }
+        if (ema_acc[seq_id] < thresh) {
+            static const int32_t base_skip = getenv("LLAMA_DSPARK_ADAPT_SKIP") ? std::max(1, atoi(getenv("LLAMA_DSPARK_ADAPT_SKIP"))) : 12;
+            skip_len[seq_id] = skip_len[seq_id] > 0 ? std::min(base_skip * 2, skip_len[seq_id] * 2) : base_skip;
+            skip_rem[seq_id] = skip_len[seq_id];
+        } else {
+            skip_len[seq_id] = 0;
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1491,6 +1540,11 @@ public:
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
             if (!dp.drafting) {
+                continue;
+            }
+            last_pos0[seq_id] = dp.pos0;
+            if (skip_rem[seq_id] > 0) {
+                skip_rem[seq_id]--;
                 continue;
             }
 
@@ -1523,7 +1577,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                const int32_t idx = batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, !sampled[seq_id]);
                 if (state) {
                     // reserved up front, so the views of the earlier tokens stay valid
                     GGML_ASSERT(block_state.size() + n_embd_dec <= block_state.capacity());
@@ -1591,6 +1645,7 @@ public:
                     result.clear();
                     dp.result_q->clear();
                 }
+                last_draft_n[seq_id] = (int32_t) result.size();
                 continue;
             }
 
@@ -1623,6 +1678,7 @@ public:
             if (result.size() < (size_t) params.n_min) {
                 result.clear();
             }
+            last_draft_n[seq_id] = (int32_t) result.size();
         }
     }
 };

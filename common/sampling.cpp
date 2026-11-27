@@ -807,13 +807,47 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         }
 
         // rejected: tokens outside q's support keep all of p
+        // Use O(1) lookup table when cur_p is large (e.g. top_k=0 -> 200K vocab) instead of O(|V| * |q|) scan
         residual.clear();
         float sum = 0.0f;
-        for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
-            if (r > 0.0f) {
-                residual.push_back({ cur_p->data[k].id, 0.0f, r });
-                sum += r;
+        if (cur_p->size > 256 && !q.empty()) {
+            thread_local std::vector<float> q_lut;
+            llama_token max_id = 0;
+            for (const auto & e : q) {
+                if (e.id > max_id) {
+                    max_id = e.id;
+                }
+            }
+            if ((size_t) max_id + 1 > q_lut.size()) {
+                q_lut.resize((size_t) max_id + 1, 0.0f);
+            }
+            for (const auto & e : q) {
+                if (e.id >= 0) {
+                    q_lut[e.id] = e.p;
+                }
+            }
+            const size_t lut_sz = q_lut.size();
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const llama_token cid = cur_p->data[k].id;
+                const float qp = (cid >= 0 && (size_t) cid < lut_sz) ? q_lut[cid] : 0.0f;
+                const float r = p_of(k) - qp;
+                if (r > 0.0f) {
+                    residual.push_back({ cid, 0.0f, r });
+                    sum += r;
+                }
+            }
+            for (const auto & e : q) {
+                if (e.id >= 0) {
+                    q_lut[e.id] = 0.0f;
+                }
+            }
+        } else {
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+                if (r > 0.0f) {
+                    residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                    sum += r;
+                }
             }
         }
 

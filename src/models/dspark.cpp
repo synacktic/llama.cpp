@@ -245,9 +245,9 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     const bool is_rnn = model.dspark_joint_proj != nullptr;
     GGML_ASSERT(!is_rnn || hidden != nullptr);
 
-    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens]
+    ggml_tensor * base = res->t_logits; // [n_vocab, n_tokens] (or [n_vocab, (block_drafts-1)*n_blocks] when anchor skipped)
     const int64_t n_vocab = base->ne[0];
-    const int64_t n_tok   = base->ne[1];
+    const int64_t n_tok   = g.n_tokens;
 
     const auto it = model.gguf_kv.find("dflash.block_size");
     GGML_ASSERT(it != model.gguf_kv.end() && "DSpark draft requires 'dflash.block_size' in GGUF metadata");
@@ -268,8 +268,10 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     }
 
     // anchor (committed last) token of every block: token 0 of each block, i.e. a strided view
-    const size_t token_stride = (size_t) block_drafts * tokens->nb[0];
-    const size_t base_stride = (size_t) block_drafts * base->nb[1];
+    const bool   base_no_anchor = !sample_from_anchor && base->ne[1] == (block_drafts - 1) * n_blocks;
+    const bool   need_logits    = !(rnn_state && g.n_outputs == 0);
+    const size_t token_stride   = (size_t) block_drafts * tokens->nb[0];
+    const size_t base_stride    = (size_t) (base_no_anchor ? (block_drafts - 1) : block_drafts) * base->nb[1];
 
     ggml_tensor * prev = ggml_view_2d(ctx0, tokens, 1, n_blocks, token_stride, 0);
     prev = ggml_cont_1d(ctx0, prev, n_blocks);
@@ -318,7 +320,11 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
 
         ggml_tensor * ids_f  = ggml_cast(ctx0, ids, GGML_TYPE_F32);
         ggml_tensor * drawn  = ggml_reshape_2d(ctx0, ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, ids_f, 1, n_cand, n_blocks), idx), 1, n_blocks);
-        ggml_tensor * argmax = ggml_reshape_2d(ctx0, ggml_cast(ctx0, ggml_argmax(ctx0, col), GGML_TYPE_F32), 1, n_blocks);
+        // ids is already sorted descending by logit, so row 0 is the exact argmax (avoids a full-vocab argmax pass)
+        ggml_tensor * argmax = ggml_view_2d(ctx0, ids_f, 1, n_blocks, ids_f->nb[1], 0);
+        if (n_blocks > 1) {
+            argmax = ggml_cont(ctx0, argmax);
+        }
 
         // greedy keeps the exact argmax
         ggml_tensor * tok = ggml_add(ctx0, drawn, ggml_mul(ctx0, is_greedy, ggml_sub(ctx0, argmax, drawn)));
@@ -336,8 +342,12 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
     ggml_tensor * cat_draw = nullptr;
 
     if (!sample_from_anchor) {
-        // bonus anchor slot: pass the logits through unbiased, pad the (unread) confidence column
-        cat = ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0));
+        // bonus anchor slot: pass the logits through unbiased when raw logits are requested, pad the (unread) confidence column
+        if (need_logits) {
+            cat = base_no_anchor
+                ? ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab, n_blocks), 0.0f)
+                : ggml_cont(ctx0, ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, 0));
+        }
         if (has_conf) {
             cat_conf = ggml_sigmoid(ctx0, ggml_view_2d(ctx0, base, 1, n_blocks, base_stride, 0));
         }
@@ -394,13 +404,16 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         }
 
         // position i of every block: strided view [n_vocab, n_blocks]
-        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, i*base->nb[1]);
+        const int64_t base_pos = base_no_anchor ? (i - 1) : i;
+        ggml_tensor * base_i = ggml_view_2d(ctx0, base, n_vocab, n_blocks, base_stride, base_pos*base->nb[1]);
         ggml_tensor * col    = ggml_add(ctx0, base_i, bias);
         if (softcap > 0.0f) {
             col = ggml_scale(ctx0, ggml_tanh(ctx0, ggml_scale(ctx0, col, 1.0f/softcap)), softcap);
         }
 
-        cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+        if (need_logits) {
+            cat = cat ? ggml_concat(ctx0, cat, col, 1) : col;
+        }
 
         if (has_conf) {
             // confidence head input: predicts per-position acceptance
@@ -434,10 +447,17 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         ggml_build_forward_expand(g.gf, res->t_h_nextn);
     }
 
-    // cat is position-major; restore ubatch block-major order
-    ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
-    out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
-    out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+    if (need_logits) {
+        // cat is position-major; restore ubatch block-major order
+        ggml_tensor * out = ggml_reshape_3d(ctx0, cat, n_vocab, n_blocks, block_drafts);
+        out = ggml_cont(ctx0, ggml_permute(ctx0, out, 0, 2, 1, 3)); // [n_vocab, block_drafts, n_blocks]
+        out = ggml_reshape_2d(ctx0, out, n_vocab, n_tok);
+
+        res->t_logits = out;
+        ggml_build_forward_expand(g.gf, out);
+    } else {
+        res->t_logits = nullptr;
+    }
 
     if (has_conf) {
         ggml_tensor * conf = ggml_reshape_3d(ctx0, cat_conf, 1, n_blocks, block_drafts);
@@ -449,9 +469,6 @@ static void build_dspark_markov_head(llm_graph_context & g, const llama_model & 
         res->t_h_nextn = conf;
         ggml_build_forward_expand(g.gf, conf);
     }
-
-    res->t_logits = out;
-    ggml_build_forward_expand(g.gf, out);
 }
 
 llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) : graph_base(params) {
@@ -486,7 +503,23 @@ llama_model_dflash::graph_dspark::graph_dspark(const llm_graph_params & params) 
 
     ggml_tensor * cur = build_layers(inp_tokens);
 
-    build_logits(cur);
+    // Inkling2 rnn head never scores slot 0 (bonus anchor); skip lm_head on slot 0 when raw logits aren't needed
+    const int64_t n_blocks     = ubatch.n_seqs_unq;
+    const int64_t block_drafts = n_blocks > 0 ? n_tokens / n_blocks : 0;
+    const bool    skip_anchor  = hparams.dspark_f_rnn && rnn_state && n_outputs == 0 &&
+                                 n_blocks > 0 && n_tokens % n_blocks == 0 &&
+                                 block_drafts > 1 && block_drafts <= (int64_t) hparams.dflash_block_size;
+    if (skip_anchor) {
+        ggml_tensor * cur_draft = (n_blocks == 1)
+            ? ggml_view_2d(ctx0, cur, n_embd, block_drafts - 1, cur->nb[1], cur->nb[1])
+            : ggml_cont(ctx0, ggml_reshape_2d(ctx0,
+                ggml_view_3d(ctx0, cur, n_embd, block_drafts - 1, n_blocks,
+                    cur->nb[1], (size_t) block_drafts * cur->nb[1], cur->nb[1]),
+                n_embd, (block_drafts - 1) * n_blocks));
+        build_logits(cur_draft);
+    } else {
+        build_logits(cur);
+    }
 
     // bias the draft logits with the Markov head
     if (!hparams.dspark_f_rnn) {
