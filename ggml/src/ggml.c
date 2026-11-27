@@ -3172,7 +3172,7 @@ struct ggml_tensor * ggml_depth_mix(
         GGML_ASSERT(stack->ne[0] == n && stack->ne[2] == n_tokens && stack->ne[3] == 1);
     }
 
-    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, query->ne[1], n_tokens);
+    struct ggml_tensor * result = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n, n_tokens, query->ne[1]);
 
     const float params[2] = { eps, scale };
     ggml_set_op_params(result, params, sizeof(params));

@@ -4289,10 +4289,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][1], "rel_mask_mf32_of16", rel_mask_mf32_of16_len, rel_mask_mf32_of16_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][0], "rel_mask_mf32_of32", rel_mask_mf32_of32_len, rel_mask_mf32_of32_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 5, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
-    if (device->subgroup_arithmetic && device->subgroup_basic) {
-        // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators
+    if (device->subgroup_arithmetic && device->subgroup_basic && device->subgroup_shuffle) {
+        // SIMD16 where the subgroup size can be chosen: more registers per lane for the unrolled accumulators.
+        // The softmax finish uses an 8-lane subgroupShuffleXor per query, so subgroup size must be >= 8.
         const uint32_t dm_sg = (device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) ? 16 : 0;
-        ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32, "depth_mix_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, {}, 1, false, dm_sg == 0, dm_sg);
+        const uint32_t dm_min_sg = dm_sg ? dm_sg : device->subgroup_min_size;
+        if (dm_min_sg >= 8) {
+            const uint32_t dm_max_wg = std::min({device->properties.limits.maxComputeWorkGroupInvocations,
+                                                 device->properties.limits.maxComputeWorkGroupSize[0],
+                                                 dm_min_sg * 64u});
+            const uint32_t dm_block = dm_max_wg >= 512u ? 512u : 256u;
+            // Batch prefill (n_tokens > 8): 288 threads (= 18 SIMD16 subgroups, 3 WGs/Xe-core) divides 2304/4=576 evenly.
+            const uint32_t dm_sg_eff = dm_sg ? dm_sg : std::max(1u, device->subgroup_size);
+            const uint32_t dm_batch_block = (dm_max_wg >= 288u && (288u % dm_sg_eff) == 0) ? 288u : std::min(256u, dm_block);
+            ggml_vk_create_pipeline(device, device->pipeline_depth_mix_f32,       "depth_mix_f32",       depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, { dm_block },       1, false, dm_sg == 0, dm_sg);
+            ggml_vk_create_pipeline(device, device->pipeline_depth_mix_batch_f32, "depth_mix_batch_f32", depth_mix_f32_len, depth_mix_f32_data, "main", 4, sizeof(vk_op_depth_mix_push_constants), {1, 1, 1}, { dm_batch_block }, 1, false, dm_sg == 0, dm_sg);
+        }
     }
     ggml_vk_create_pipeline(device, device->pipeline_dsv4_hc_post_nocomb_f32,"dsv4_hc_post_nocomb_f32",dsv4_hc_post_f32_len, dsv4_hc_post_f32_data, "main", 5, sizeof(vk_op_dsv4_hc_post_push_constants), {256, 1, 1}, { 256, 0 }, 1);
 
@@ -8431,7 +8443,11 @@ void ggml_vk_depth_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const ggml_tensor * query = dst->src[1];
     const ggml_tensor * stack = dst->src[2];
 
-    vk_pipeline pipeline = ctx->device->pipeline_depth_mix_f32;
+    const uint32_t n_tokens = (uint32_t) ggml_nrows(cur);
+
+    vk_pipeline pipeline = (n_tokens > 8 && ctx->device->pipeline_depth_mix_batch_f32 != nullptr)
+        ? ctx->device->pipeline_depth_mix_batch_f32
+        : ctx->device->pipeline_depth_mix_f32;
     GGML_ASSERT(pipeline != nullptr);
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
@@ -8440,8 +8456,6 @@ void ggml_vk_depth_mix(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, query, true);
     const vk_subbuffer s_buf = stack ? ggml_vk_tensor_subbuffer(ctx, stack, true) : c_buf;
     const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,   true);
-
-    const uint32_t n_tokens = (uint32_t) ggml_nrows(cur);
 
     vk_op_depth_mix_push_constants pc = {
         (uint32_t) cur->ne[0], stack ? (uint32_t) stack->ne[1] : 0u, (uint32_t) query->ne[1],

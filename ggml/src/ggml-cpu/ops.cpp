@@ -2962,7 +2962,7 @@ void ggml_compute_forward_depth_mix(
         }
 
         for (int64_t q = 0; q < nq; ++q) {
-            float * d = (float *) ((char *) dst->data + q*dst->nb[1] + t*dst->nb[2]);
+            float * d = (float *) ((char *) dst->data + t*dst->nb[1] + q*dst->nb[2]);
             for (int64_t e = 0; e < n; ++e) {
                 d[e] = 0.0f;
             }

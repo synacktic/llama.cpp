@@ -12443,8 +12443,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     for (int64_t k : {0, 1, 4, 7}) {
         for (int64_t nq : {1, 3, 4}) {
             test_cases.emplace_back(new test_depth_mix_op(2304, k, nq, 1));
-            test_cases.emplace_back(new test_depth_mix_op(256, k, nq, 7));
-            test_cases.emplace_back(new test_depth_mix_op(255, k, nq, 3)); // scalar path
+            test_cases.emplace_back(new test_depth_mix_op(2304, k, nq, 16)); // 1-pass multi-token [n, T, nq]
+            test_cases.emplace_back(new test_depth_mix_op(3072, k, nq, 4));  // 2-pass vec4 fallback
+            test_cases.emplace_back(new test_depth_mix_op(256, k, nq, 7));   // 1-pass partial WG
+            test_cases.emplace_back(new test_depth_mix_op(255, k, nq, 3));   // scalar path
         }
     }
 

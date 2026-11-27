@@ -244,6 +244,10 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
 
 // the mix of query j of a mix() result, [n_embd, n_tokens]
 ggml_tensor * llama_model_inkling2::graph::mixed_row(ggml_tensor * mixed, int64_t j) {
+    if (mixed->op == GGML_OP_DEPTH_MIX) {
+        // GGML_OP_DEPTH_MIX outputs [n_embd, n_tokens, n_queries]: each query slice is contiguous for any n_tokens
+        return ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[1], j*mixed->nb[2]);
+    }
     ggml_tensor * row = ggml_view_2d(ctx0, mixed, n_embd, n_tokens, mixed->nb[2], j*mixed->nb[1]);
     // rows of different tokens are strided by the other queries; one token or one query is contiguous already
     return (n_tokens == 1 || mixed->ne[1] == 1) ? row : ggml_cont(ctx0, row);

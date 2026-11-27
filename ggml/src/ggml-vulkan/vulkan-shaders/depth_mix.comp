@@ -3,19 +3,21 @@
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
 
 // Attention over depth (inkling2), one workgroup per token:
-//   states = [stack[:, 0..k), rms_norm(cur)], w[:, q] = softmax_j(scale * states[:, j] . query[:, q]), dst[:, q] = states w[:, q]
+//   states = [stack[:, 0..k), rms_norm(cur)], w[:, q] = softmax_j(scale * states[:, j] . query[:, q]),
+//   dst[:, t, q] = states * w[:, q] (layout [n, T, nq] so every query slice [n, T] is contiguous).
 // The stack rows are normalized already. At most MAX_S = 8 states (k < 8) and MAX_Q = 4 queries (checked in supports_op).
-// One pass reads every state element once and keeps all dot products in registers (loops unrolled to the maxima,
-// guarded by the uniform k and nq), then one subgroup reduction per product, a parallel finish and the weighted sum.
+// Uses a specialization-constant BLOCK_SIZE (512 for small T, 288 for batch prefill so 288*2 = 2304/4 evenly) and an
+// 8-lane subgroupShuffleXor softmax finish (2 workgroup barriers total instead of 3).
 
-#define BLOCK_SIZE 512
+layout(constant_id = 0) const uint BLOCK_SIZE = 512;
 #define MAX_S 8
 #define MAX_Q 4
 #define MAX_SG 64
 
-layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter
 {
@@ -26,7 +28,7 @@ layout(push_constant) uniform parameter
     uint nb_d1; uint nb_d2;
     uint c_offset; uint q_offset; uint s_offset; uint d_offset;
     float eps; float scale;
-    uint vec4_ok; // every offset, stride and n a multiple of 4: vec4 loads (one round of loads instead of n/BLOCK_SIZE)
+    uint vec4_ok; // every offset, stride and n a multiple of 4: vec4 loads
 };
 
 layout(binding = 0, std430) readonly buffer C { float data_c[]; };
@@ -118,43 +120,47 @@ void main() {
     }
     barrier();
 
-    // every product finished by its own thread
+    // Each query q in [0, nq) owns an 8-lane slice [q*8 .. q*8 + 7] inside one subgroup (subgroup size >= 8).
     const uint nsg = gl_NumSubgroups;
-    if (tid < ns*MAX_Q) {
-        const uint j = tid / MAX_Q;
-        const uint q = tid % MAX_Q;
-        if (q < nq) {
-            float s2 = 0.0f;
-            for (uint g = 0; g < nsg; ++g) {
-                s2 += red[0][g];
-            }
-            const float r = inversesqrt(s2/float(n) + eps);
+    if (gl_SubgroupID * gl_SubgroupSize < nq * MAX_S) {
+        const uint q = tid / MAX_S;
+        const uint j = tid % MAX_S;
+        const bool valid = (q < nq) && (j < ns);
+
+        float val = -3.402823466e38f;
+        if (valid) {
             float d = 0.0f;
             for (uint g = 0; g < nsg; ++g) {
                 d += red[1 + j*MAX_Q + q][g];
             }
-            wsh[j*MAX_Q + q] = scale*(j == k ? d*r : d);
-            if (tid == 0) {
-                rsh = r;
+            if (j == k) {
+                float s2 = 0.0f;
+                for (uint g = 0; g < nsg; ++g) {
+                    s2 += red[0][g];
+                }
+                const float r = inversesqrt(s2/float(n) + eps);
+                if (q == 0) {
+                    rsh = r;
+                }
+                val = scale * (d * r);
+            } else {
+                val = scale * d;
             }
         }
-    }
-    barrier();
 
-    if (tid < nq) {
-        float m = -1.0e30f;
-        for (uint j = 0; j < ns; ++j) {
-            m = max(m, wsh[j*MAX_Q + tid]);
-        }
-        float sum = 0.0f;
-        for (uint j = 0; j < ns; ++j) {
-            const float x = exp(wsh[j*MAX_Q + tid] - m);
-            wsh[j*MAX_Q + tid] = x;
-            sum += x;
-        }
-        const float inv = 1.0f/sum;
-        for (uint j = 0; j < ns; ++j) {
-            wsh[j*MAX_Q + tid] *= inv;
+        float m = val;
+        m = max(m, subgroupShuffleXor(m, 1u));
+        m = max(m, subgroupShuffleXor(m, 2u));
+        m = max(m, subgroupShuffleXor(m, 4u));
+
+        const float e = valid ? exp(val - m) : 0.0f;
+        float sum = e;
+        sum += subgroupShuffleXor(sum, 1u);
+        sum += subgroupShuffleXor(sum, 2u);
+        sum += subgroupShuffleXor(sum, 4u);
+
+        if (valid) {
+            wsh[j*MAX_Q + q] = e / sum;
         }
     }
     barrier();
@@ -178,7 +184,7 @@ void main() {
             }
             [[unroll]] for (uint q = 0; q < MAX_Q; ++q) {
                 if (q < nq) {
-                    data_d4[((d_offset + t*nb_d2 + q*nb_d1) >> 2) + e4] = o[q];
+                    data_d4[((d_offset + t*nb_d1 + q*nb_d2) >> 2) + e4] = o[q];
                 }
             }
         }
@@ -200,7 +206,7 @@ void main() {
         }
         [[unroll]] for (uint q = 0; q < MAX_Q; ++q) {
             if (q < nq) {
-                data_d[d_offset + t*nb_d2 + q*nb_d1 + e] = o[q];
+                data_d[d_offset + t*nb_d1 + q*nb_d2 + e] = o[q];
             }
         }
     }
