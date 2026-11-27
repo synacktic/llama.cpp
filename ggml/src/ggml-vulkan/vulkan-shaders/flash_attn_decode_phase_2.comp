@@ -152,15 +152,21 @@ void vq8_stage(const uint vq8_head_bytes, const uint pos0, const uint d0, const 
     const uint q0 = blk + 2 + (d0 % 32);              // first quant byte: word or half-word aligned
     const uint w0 = q0 / 4;
     const bool half_aligned = (q0 % 4) != 0;
-    [[unroll]] for (uint e4 = 0; e4 < Bc / 4; ++e4) {
-        uint word;
-        if (half_aligned) {
-            word = (data_vu32[w0 + e4] >> 16) | (data_vu32[w0 + e4 + 1] << 16);
-        } else {
-            word = data_vu32[w0 + e4];
+    if (half_aligned) {
+        uint prev = ((d0 % 32) == 0) ? dw : data_vu32[w0];
+        [[unroll]] for (uint e4 = 0; e4 < Bc / 4; ++e4) {
+            const uint next = data_vu32[w0 + e4 + 1];
+            const uint word = (prev >> 16) | (next << 16);
+            prev = next;
+            const uint dim = e4 * 4;   // within the Bc slice
+            Vq8Poolsh.tile[tbase + ((dim / TM) * TM * TK + lane * TM + dim % TM) / 4] = q8x4_to_f16(word) * d;
         }
-        const uint dim = e4 * 4;   // within the Bc slice
-        Vq8Poolsh.tile[tbase + ((dim / TM) * TM * TK + lane * TM + dim % TM) / 4] = q8x4_to_f16(word) * d;
+    } else {
+        [[unroll]] for (uint e4 = 0; e4 < Bc / 4; ++e4) {
+            const uint word = data_vu32[w0 + e4];
+            const uint dim = e4 * 4;   // within the Bc slice
+            Vq8Poolsh.tile[tbase + ((dim / TM) * TM * TK + lane * TM + dim % TM) / 4] = q8x4_to_f16(word) * d;
+        }
     }
 }
 #endif

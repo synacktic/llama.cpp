@@ -1695,6 +1695,9 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         uint32_t group_sz_ph1 = std::min(std::max(aligned_q_len * sg_sz, 64u), 256u);
         uint32_t out_per_wg_ph1 = std::min(pipeline_state.decode_n, 256u / sg_sz);
         size_t shmem_k_sz = group_sz_ph1 / sg_sz * tm * tk * sizeof(ggml_fp16_t);
+        if (pipeline_state.k_q8) {
+            shmem_k_sz = std::max(shmem_k_sz, (size_t) p_chunk_ph1 * hsk * sizeof(ggml_fp16_t));
+        }
         size_t shmem_mask_sz = out_per_wg_ph1 * p_chunk_ph1 * sizeof(float);
         size_t shmem_p_sz = p_chunk_ph1 * pmat_row * tn * sizeof(float);
         // K shmem is reused with mask/p, calculate the max size
@@ -9485,10 +9488,21 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // tile 8 measured >= 16 for every type at 1 row (128 vs 159 GRF on Xe3)
         const uint32_t tile = fadq_tile == 8 || fadq_tile == 16 ? fadq_tile : 8;
         // f16 K/V: only where one subgroup holds all the query rows (RG == 1: inkling2 decode/verify, f16 128K pass 6.3 -> 4.9 ms);
-        // with row groups (head size 256 x 8 query heads) the Xe coopmat decode is faster on f16 (3.3 vs 3.7 ms, 4 rows 5.4 vs 15.5)
+        // with row groups (head size 256 x 8 query heads) the Xe coopmat decode is faster on f16 (3.3 vs 3.7 ms, 4 rows 5.4 vs 15.5).
+        // q8_0 K/V: Xe coopmat 2-phase (fa_decode_ph1_kq8 + ph2_vq8) beats fadq whenever RG >= 3 (e.g. D=256 G=8 nb=2..8: 2.1-3.0x faster).
+        static const bool fadq_no_xe_fa = getenv("GGML_VK_NO_XE_FA") != nullptr && atoi(getenv("GGML_VK_NO_XE_FA")) != 0;
+        static const bool fadq_no_xe_q8 = getenv("GGML_VK_NO_XE_FA_Q8") != nullptr;
+        const bool fadq_xe_q8_better = !fadq_no_xe_fa && !fadq_no_xe_q8 &&
+                                       ctx->device->xe_fa_support &&
+                                       ctx->device->properties.deviceID != 0xFD80 && ctx->device->properties.deviceID != 0xFD81 &&
+                                       !has_indexed_bias && !sinks_per_tok &&
+                                       (uint32_t) neq1 <= 8u && G >= 1u && G <= 16u && D <= 256u &&
+                                       k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                                       (RG >= 3u || n_t_tiles > 1u);
         const bool fadq_f16_ok = fadq_mode == 2 || (fadq_mode == 1 && ((RG == 1 && n_t_tiles == 1) || (has_indexed_bias && neq1 <= 8)));
+        const bool fadq_quant_ok = any_quant && !(fadq_mode == 1 && fadq_xe_q8_better);
         const uint64_t fadq_shmem = PS > 1 ? (uint64_t) nsg * RS * (D + 2) * sizeof(float) : 16ull;
-        const bool fadq = fadq_mode > 0 && (any_quant || fadq_f16_ok) && kv_pair_ok && ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+        const bool fadq = fadq_mode > 0 && (fadq_quant_ok || fadq_f16_ok) && kv_pair_ok && ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
                           HSK == HSV && HSK % 128 == 0 && G >= 1 && (uint64_t) G * nek2 == (uint64_t) neq2 && nek2 == nev2 &&
                           (uint32_t) neq1 <= fadq_max_n && RG <= fadq_max_rg && nsg * 16 <= ctx->device->properties.limits.maxComputeWorkGroupInvocations &&
                           fadq_shmem <= ctx->device->properties.limits.maxComputeSharedMemorySize &&
@@ -9752,9 +9766,9 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                (t->nb[1] | t->nb[2] | t->nb[3]) % 4 == 0 && ggml_vk_tensor_buffer_offset(ctx, t) % 4 == 0;
     };
     const bool xe_decode_shape = neq1 <= 8 && (neq2 / nev2) <= 64;
-    // the kernels' shared pads cover HS <= 128 (K tile) and up to 16 output rows per V workgroup (pv_ratio <= 16)
-    const bool xe_k_q8 = xe_decode_shape && !xe_fa_kv_scratch && nek0 <= 128 && xe_q8_ok(k, (uint32_t) nek0);
-    const bool xe_v_q8 = xe_decode_shape && !xe_fa_kv_scratch && nev0 <= 128 && (neq2 / nev2) <= 16 && xe_q8_ok(v, (uint32_t) nev0);
+    // the kernels' shared pads cover HS <= 256 (K tile: p_chunk_ph1 * HS * 2 <= 24 KB) and up to 16 output rows per V workgroup (pv_ratio <= 16)
+    const bool xe_k_q8 = xe_decode_shape && !xe_fa_kv_scratch && nek0 <= 256 && xe_q8_ok(k, (uint32_t) nek0);
+    const bool xe_v_q8 = xe_decode_shape && !xe_fa_kv_scratch && nev0 <= 256 && (neq2 / nev2) <= 16 && xe_q8_ok(v, (uint32_t) nev0);
     const bool xe_k_ok = k->type == GGML_TYPE_F16 || xe_k_q8;
     const bool xe_v_ok = v->type == GGML_TYPE_F16 || xe_v_q8;
     if ((xe_k_q8 || xe_v_q8) && xe_k_ok && xe_v_ok) {
