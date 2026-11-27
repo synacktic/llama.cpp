@@ -38,6 +38,8 @@ const uint NSG = WG / SG;
 const uint NCH = D / 128;           // 8-dim chunks per lane
 const uint R = G * T;               // query rows per KV head
 const uint LPP = SG / TILE;         // lanes holding the same position after the reduction (1 or 2)
+// HAS_BIAS: 0 = none, 1 = indexed bias (mixed tokens per subgroup), 2 = indexed bias with every row in a subgroup
+// belonging to the same query token (T==1 or RS divides G) -> single mask/bias-index prefetch & constant-bin cache.
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
 layout (binding = 1) readonly buffer K {uint data_k[];};
@@ -179,8 +181,8 @@ void main() {
     uint bi0_off = 0u;
     uint bi_off[RS];
     uint bt_off[RS];
-    if (HAS_BIAS != 0 && T == 1) {
-        const uint t0_tok = min(t_base, p.n_tok - 1);
+    if (HAS_BIAS == 2) {
+        const uint t0_tok = min(t_base + (rg * RS) / G, p.n_tok - 1);
         const uint tok0 = iq3 * p.n_tok + t0_tok;
         m0_off = (iq3 % p.nem3) * p.nbm3 + min(t0_tok, p.nem1 - 1) * p.nbm1;
         bi0_off = tok0 * p.KV;
@@ -222,7 +224,7 @@ void main() {
 
     uint last_b = 0xFFFFFFFFu;
     float last_bv[RS];
-    if (HAS_BIAS != 0 && T == 1) {
+    if (HAS_BIAS == 2) {
         [[unroll]] for (uint i = 0; i < RS; ++i) {
             last_bv[i] = 0.0;
         }
@@ -234,7 +236,7 @@ void main() {
         const uint pos_clamped = min(mypos, p.KV - 1);
         float m_single = uintBitsToFloat(0xFF800000);
         uint b_single = 0u;
-        if (HAS_BIAS != 0 && T == 1 && valid) {
+        if (HAS_BIAS == 2 && valid) {
             // Prefetch mask and bias-index before Q.K so their latency overlaps K loads + FMAs + reduction.
             m_single = float(data_m[m0_off + pos_clamped]);
             b_single = uint(data_bi[bi0_off + pos_clamped]);
@@ -285,7 +287,7 @@ void main() {
         }
 
         float bv[RS];
-        if (HAS_BIAS != 0 && T == 1) {
+        if (HAS_BIAS == 2) {
             if (subgroupAll(!valid || b_single == last_b)) {
                 [[unroll]] for (uint i = 0; i < RS; ++i) {
                     bv[i] = last_bv[i];
@@ -308,7 +310,7 @@ void main() {
         float pr[RS];
         [[unroll]] for (uint i = 0; i < RS; ++i) {
             float mv;
-            if (HAS_BIAS != 0 && T == 1) {
+            if (HAS_BIAS == 2) {
                 mv = m_single + bv[i];
             } else {
                 mv = valid ? float(data_m[moff[i] + pos_clamped]) : uintBitsToFloat(0xFF800000);

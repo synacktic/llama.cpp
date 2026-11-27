@@ -6,6 +6,8 @@
 #extension GL_KHR_memory_scope_semantics : enable
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
 #extension GL_KHR_cooperative_matrix : enable
 #extension GL_EXT_shared_memory_block : enable
 
@@ -22,6 +24,8 @@ layout (binding = 1) readonly buffer KU64 {uvec2 data_ku64[];};
 layout (binding = 2) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) buffer P {float16_t data_p[];};
 layout (binding = 4) buffer MAX {float data_max[];};
+layout (binding = 5) readonly buffer BT {float data_bt[];};
+layout (binding = 6) readonly buffer BI {int data_bi[];};
 
 layout (push_constant) uniform parameter
 {
@@ -61,6 +65,7 @@ layout (constant_id = 6) const uint pmat_count = 4;
 layout (constant_id = 7) const uint TM = 8;
 layout (constant_id = 8) const uint TN = 16;
 layout (constant_id = 9) const uint shmem_size = 49152;
+layout (constant_id = 10) const uint INDEXED_BIAS = 0;
 
 const uint TK = 16;
 const uint sg_count = WorkGroupSize / SubGroupSize;
@@ -78,12 +83,13 @@ const uint warp_o_row = (gqa_ratio + sg_count - 1) / sg_count;
 
 #define SLM_PV_SIZE (p_reduce * pmat_row * TN)
 #define SLM_MASK_SIZE (Br * p_reduce)
+#define SLM_BI_SIZE ((INDEXED_BIAS != 0) ? (Br * p_reduce) : 0)
 
 const bool k_in_shmem = k_loops * k_per_loop <= shmem_size / 2;
 const uint ksh_size = k_in_shmem ? (k_loops * k_per_loop) : (sg_count * TM * TK);
 
 shared sh_block {
-    float F32sh[SLM_PV_SIZE + SLM_MASK_SIZE];
+    float F32sh[SLM_PV_SIZE + SLM_MASK_SIZE + SLM_BI_SIZE];
 } F32Poolsh;
 
 shared shf16_alias {
@@ -187,6 +193,7 @@ void main() {
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
 
     float Maskf[p_reduce / SubGroupSize];
+    uint BidxPrefetch[p_reduce / SubGroupSize];
 
     if (out_row_idx < p.neq1 && single_head_mask) {
         if (out_row_idx < p.nem1) {
@@ -203,6 +210,13 @@ void main() {
                 const uint mask_offset = idx * SubGroupSize + mask_base;
                 Maskf[idx] = (mask_offset < p.nek1) ? 0.0f : NEG_FLT_MAX_OVER_2;
             }
+        }
+    }
+    if (INDEXED_BIAS != 0 && sg < Br && out_row_idx < p.neq1) {
+        const uint bi_row_base = (batch_idx * p.neq1 + out_row_idx) * p.nek1;
+        [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+            const uint mask_offset = idx * SubGroupSize + mask_base;
+            BidxPrefetch[idx] = (mask_offset < p.nek1) ? uint(data_bi[bi_row_base + mask_offset]) : 0u;
         }
     }
 
@@ -328,6 +342,11 @@ void main() {
             F32Poolsh.F32sh[SLM_PV_SIZE + sg * p_reduce + idx * SubGroupSize + lane] = Maskf[idx];
         }
     }
+    if (INDEXED_BIAS != 0 && sg < Br && out_row_idx < p.neq1) {
+        [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+            F32Poolsh.F32sh[SLM_PV_SIZE + SLM_MASK_SIZE + sg * p_reduce + idx * SubGroupSize + lane] = uintBitsToFloat(BidxPrefetch[idx]);
+        }
+    }
 
     [[unroll]] for (uint out_r = 0; out_r < Br; ++out_r) {
         if (out_r + out_idx * Br < p.neq1) {
@@ -347,6 +366,24 @@ void main() {
                 [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
                     Maskf[idx] = F32Poolsh.F32sh[SLM_PV_SIZE + out_r * p_reduce + idx * SubGroupSize + lane];
                 }
+            }
+
+            uint Bidx[p_reduce / SubGroupSize];
+            bool bi_same = false;
+            uint bi_b0 = 0u;
+            if (INDEXED_BIAS != 0) {
+                [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+                    Bidx[idx] = floatBitsToUint(F32Poolsh.F32sh[SLM_PV_SIZE + SLM_MASK_SIZE + out_r * p_reduce + idx * SubGroupSize + lane]);
+                }
+                bi_b0 = subgroupBroadcastFirst(Bidx[0]);
+                bool local_same = true;
+                [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+                    const uint pos = idx * SubGroupSize + mask_base;
+                    if (pos < p.nek1 && Bidx[idx] != bi_b0) {
+                        local_same = false;
+                    }
+                }
+                bi_same = subgroupAll(local_same);
             }
 
             float Of[warp_o_row][p_reduce / SubGroupSize];
@@ -380,6 +417,23 @@ void main() {
 
                 [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
                     Of[r][idx] = Of[r][idx] + Maskf[idx];
+                }
+
+                if (INDEXED_BIAS != 0 && sg * warp_o_row + r < gqa_ratio) {
+                    const uint bt_base = ((batch_idx * p.neq1 + (out_r + out_idx * Br)) * p.neq2 + head_q_idx) * p.n_bias_bins;
+                    if (bi_same) {
+                        const float bv = data_bt[bt_base + bi_b0];
+                        [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+                            Of[r][idx] += bv;
+                        }
+                    } else {
+                        [[unroll]] for (uint idx = 0; idx < p_reduce / SubGroupSize; ++idx) {
+                            const uint pos = idx * SubGroupSize + mask_base;
+                            if (pos < p.nek1) {
+                                Of[r][idx] += data_bt[bt_base + Bidx[idx]];
+                            }
+                        }
+                    }
                 }
 
                 float Mtempf = NEG_FLT_MAX_OVER_2;

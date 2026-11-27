@@ -64,6 +64,7 @@ layout (constant_id = 10) const uint Flags = 0;
 
 #define UNALIGNED_SEQ_LEN_BIT (1 << 0)
 #define SINK_ENABLE_BIT (1 << 16)
+#define SINK_PER_TOK_BIT (1 << 17)
 
 const uint TK = 16;
 const uint o_row = gqa_ratio * Wr;
@@ -219,7 +220,12 @@ void main() {
         o_mask[r] = (Wr * out_row_idx + row_idx < p.neq1) && (col_idx < gqa_ratio) && (row_idx < Wr);
         o_offset[r] = (row_idx * o_dim + col_idx * HSV) / 4;
         if ((p.flag & SINK_ENABLE_BIT) != 0) {
-            sink[r] = data_s[col_idx + head_v_idx * gqa_ratio];
+            const uint tok_s = min(Wr * out_row_idx + row_idx, p.neq1 - 1);
+            const uint head_s = min(col_idx + head_v_idx * gqa_ratio, p.neq2 - 1);
+            const uint sink_idx = ((p.flag & SINK_PER_TOK_BIT) != 0)
+                ? ((batch_idx * p.neq1 + tok_s) * p.neq2 + head_s)
+                : head_s;
+            sink[r] = data_s[sink_idx];
         }
     }
 

@@ -1698,7 +1698,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         if (pipeline_state.k_q8) {
             shmem_k_sz = std::max(shmem_k_sz, (size_t) p_chunk_ph1 * hsk * sizeof(ggml_fp16_t));
         }
-        size_t shmem_mask_sz = out_per_wg_ph1 * p_chunk_ph1 * sizeof(float);
+        size_t shmem_mask_sz = out_per_wg_ph1 * p_chunk_ph1 * sizeof(float) * (pipeline_state.indexed_bias ? 2u : 1u);
         size_t shmem_p_sz = p_chunk_ph1 * pmat_row * tn * sizeof(float);
         // K shmem is reused with mask/p, calculate the max size
         shmem_ph1_sz = std::max(shmem_k_sz, shmem_mask_sz + shmem_p_sz);
@@ -3758,8 +3758,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string name = std::string("fa_dec_kq_") + ggml_type_name(st.kt) + "_" + ggml_type_name(st.vt) + "_d" + std::to_string(st.D) +
                                  "_g" + std::to_string(st.G) + "_t" + std::to_string(st.T) + "_tile" + std::to_string(st.tile) + "_sg" + std::to_string(st.nsg) +
                                  "_rs" + std::to_string(st.rs) + "_rg" + std::to_string(st.rg) + (st.has_bias ? "_b1" : "");
+        const uint32_t bias_mode = st.has_bias ? ((st.T == 1u || (st.rs <= st.G && (st.G % st.rs) == 0u)) ? 2u : 1u) : 0u;
         ggml_vk_create_pipeline2(device, it.second, name, spv_len, spv, "main", 7, sizeof(vk_fadq_push_constants), {1, 1, 1},
-                                 {st.nsg * 16, st.D, st.G, st.T, st.rs, st.rg, st.nsg / st.rg, st.has_bias ? 1u : 0u}, 1, true, true, 16);
+                                 {st.nsg * 16, st.D, st.G, st.T, st.rs, st.rg, st.nsg / st.rg, bias_mode}, 1, true, true, 16);
     }
 
 #if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
@@ -3774,15 +3775,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             std::vector<uint32_t> sc_ph1 = { xe_fa_params.workgroup_size[0], pipeline_state.qk_ratio, pipeline_state.HSK,
                                              xe_fa_params.subgroup_size[0], xe_fa_params.decode_params.p_chunk_ph1,
                                              xe_fa_params.decode_params.out_per_wg_ph1, xe_fa_params.decode_params.p_chunk_ph1 / xe_fa_params.tm,
-                                             xe_fa_params.tm, xe_fa_params.tn, shmem_sz };
+                                             xe_fa_params.tm, xe_fa_params.tn, shmem_sz, pipeline_state.indexed_bias ? 1u : 0u };
             std::vector<uint32_t> sc_ph2 = { xe_fa_params.workgroup_size[1], pipeline_state.pv_ratio, pipeline_state.HSV,
                                              xe_fa_params.decode_params.out_row_per_wg_ph2, xe_fa_params.subgroup_size[1], xe_fa_params.decode_params.split_p_per_iter_ph2,
                                              xe_fa_params.decode_params.p_chunk_ph1, xe_fa_params.decode_params.out_col_per_wg_ph2,
                                              xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.decode_params.pipeline_flag_ph2 };
             if (pipeline_state.k_q8) {
-                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1_kq8", fa_decode_ph1_kq8_cm1_len, fa_decode_ph1_kq8_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
+                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1_kq8", fa_decode_ph1_kq8_cm1_len, fa_decode_ph1_kq8_cm1_data, "main", 7, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
             } else {
-                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1", fa_decode_ph1_cm1_len, fa_decode_ph1_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
+                ggml_vk_create_pipeline(device, pipelines.first, "xe_fa_decode_ph1", fa_decode_ph1_cm1_len, fa_decode_ph1_cm1_data, "main", 7, sizeof(vk_xe_fa_push_constants), { 1, xe_fa_params.decode_params.p_chunk_ph1, 1 }, sc_ph1, 1, false, true, xe_fa_params.subgroup_size[0]);
             }
             if (pipeline_state.v_q8) {
                 ggml_vk_create_pipeline(device, pipelines.second, "xe_fa_decode_ph2_vq8", fa_decode_ph2_vq8_cm1_len, fa_decode_ph2_vq8_cm1_data, "main", 5, sizeof(vk_xe_fa_push_constants), { 1, 1, 1 }, sc_ph2, 1, false, true, xe_fa_params.subgroup_size[0]);
@@ -9496,8 +9497,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t T_TILE = (uint32_t) neq1 == 1 ? 1u : std::min<uint32_t>((uint32_t) neq1, std::min(max_t_for_rg, fadq_max_t));
         const uint32_t n_t_tiles = CEIL_DIV((uint32_t) neq1, T_TILE);
         const uint32_t R = G * T_TILE;
-        const uint32_t RG = std::max(1u, CEIL_DIV(R * NCH, fadq_rmax));
-        const uint32_t RS = std::max(1u, CEIL_DIV(R, RG));
+        // For indexed-bias decode with G <= fadq_rmax (e.g. Inkling G=3, rmax=4), keep RS == G (RG == T_TILE)
+        // when it fits fadq_max_rg so every subgroup owns a single query token (HAS_BIAS == 2 fast path).
+        const bool fadq_keep_same_tok = has_indexed_bias && T_TILE > 1u && G <= fadq_rmax && T_TILE <= fadq_max_rg && NCH == 1u;
+        const uint32_t RG = fadq_keep_same_tok ? T_TILE : std::max(1u, CEIL_DIV(R * NCH, fadq_rmax));
+        const uint32_t RS = fadq_keep_same_tok ? G : std::max(1u, CEIL_DIV(R, RG));
         const uint32_t PS = std::max(1u, fadq_nsg / RG);
         const uint32_t nsg = RG * PS;
         static const uint32_t fadq_tile = getenv("GGML_VK_FADQ_TILE") ? (uint32_t) atoi(getenv("GGML_VK_FADQ_TILE")) : 0;
@@ -9508,14 +9512,15 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         // q8_0 K/V: Xe coopmat 2-phase (fa_decode_ph1_kq8 + ph2_vq8) beats fadq whenever RG >= 3 (e.g. D=256 G=8 nb=2..8: 2.1-3.0x faster).
         static const bool fadq_no_xe_fa = getenv("GGML_VK_NO_XE_FA") != nullptr && atoi(getenv("GGML_VK_NO_XE_FA")) != 0;
         static const bool fadq_no_xe_q8 = getenv("GGML_VK_NO_XE_FA_Q8") != nullptr;
+        static const uint32_t fadq_xe_min_rg = getenv("GGML_VK_FADQ_XE_MIN_RG") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_FADQ_XE_MIN_RG"))) : 3u;
         const bool fadq_xe_q8_better = !fadq_no_xe_fa && !fadq_no_xe_q8 &&
                                        ctx->device->xe_fa_support &&
                                        ctx->device->properties.deviceID != 0xFD80 && ctx->device->properties.deviceID != 0xFD81 &&
-                                       !has_indexed_bias && !sinks_per_tok &&
-                                       (uint32_t) neq1 <= 8u && G >= 1u && G <= 16u && D <= 256u &&
+                                       (!has_indexed_bias || (get_misalign_bytes(ctx, bias_table) == 0 && get_misalign_bytes(ctx, bias_indices) == 0)) &&
+                                       (uint32_t) neq1 <= 8u && G >= 4u && G <= 16u && D <= 256u &&
                                        k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
-                                       (RG >= 3u || n_t_tiles > 1u);
-        const bool fadq_f16_ok = fadq_mode == 2 || (fadq_mode == 1 && ((RG == 1 && n_t_tiles == 1) || (has_indexed_bias && neq1 <= 8)));
+                                       (RG >= fadq_xe_min_rg || n_t_tiles > 1u);
+        const bool fadq_f16_ok = !any_quant && (fadq_mode == 2 || (fadq_mode == 1 && ((RG == 1 && n_t_tiles == 1) || (has_indexed_bias && G < 4u && neq1 <= 8))));
         const bool fadq_quant_ok = any_quant && !(fadq_mode == 1 && fadq_xe_q8_better);
         const uint64_t fadq_shmem = PS > 1 ? (uint64_t) nsg * RS * (D + 2) * sizeof(float) : 16ull;
         const bool fadq = fadq_mode > 0 && (fadq_quant_ok || fadq_f16_ok) && kv_pair_ok && ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
@@ -9797,8 +9802,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                  mask != nullptr && mask->type == GGML_TYPE_F16;
     // top3-hillclimb: GGML_VK_NO_XE_FA=1 turns the Intel Xe FA kernels off (A/B); GGML_VK_FA_TRACE=1 prints the path per shape
     static const bool no_xe_fa = getenv("GGML_VK_NO_XE_FA") != nullptr && atoi(getenv("GGML_VK_NO_XE_FA")) != 0;
-    const bool xe_fa_bias_ok = (!has_indexed_bias || (get_misalign_bytes(ctx, bias_table) == 0 && get_misalign_bytes(ctx, bias_indices) == 0)) &&
-        (!force_scalar_fa || (neq1 > 8 || (neq2 / nev2) > 64));
+    const bool xe_fa_bias_ok = (!has_indexed_bias || (get_misalign_bytes(ctx, bias_table) == 0 && get_misalign_bytes(ctx, bias_indices) == 0));
     xe_fa_opt = !no_xe_fa && xe_fa_supported_platform && xe_fa_supported_usage && xe_fa_supported_dtype && xe_fa_bias_ok;
     static const bool fa_trace = getenv("GGML_VK_FA_TRACE") != nullptr;
     if (fa_trace) {
@@ -9864,6 +9868,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 vk_xe_fa_pipeline_state decode_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, xe_decode_n, false, false, false, false };
                 decode_state.k_q8 = xe_k_q8;
                 decode_state.v_q8 = xe_v_q8;
+                decode_state.indexed_bias = has_indexed_bias;
                 decode_state.unaligned_seq_len = nek1 % 256 != 0;
                 xe_fa_params = get_xe_fa_tuning_params(vk_dev, decode_state, false);
                 const uint32_t split_p_size = xe_fa_params.decode_params.p_chunk_ph1;
@@ -10231,7 +10236,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             if (xe_skip != 1) {
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline_dual_phases.first, 1);
             ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline_dual_phases.first,
-                { q_temp_buf, k_buf, mask_buf, p_temp_buf, max_temp_buf },
+                { q_temp_buf, k_buf, mask_buf, p_temp_buf, max_temp_buf, bt_buf, bi_buf },
                 pc_xe_fa, { (uint32_t)ph1_wg, (uint32_t)nek1, (uint32_t)neq3 });
             }
 
