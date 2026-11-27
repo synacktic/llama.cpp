@@ -689,6 +689,7 @@ enum topk_moe_mode {
 
 enum rms_norm_mode {
     RMS_NORM_MUL,
+    RMS_NORM_SCALE,
     RMS_NORM_MUL_ADD,
     RMS_NORM_MUL_ADD_MUL,
     RMS_NORM_MUL_ROPE,

@@ -2496,9 +2496,13 @@ extern "C" {
             bool                  lower,
             bool                  uni);
 
-    // TODO: add ggml_gated_delta_net_set_bcast() to be able to configure Q, K broadcast type: tiled vs interleaved [TAG_GGML_GDN_BCAST]
-    // ref: https://github.com/ggml-org/llama.cpp/pull/19468#discussion_r2786394306
-    //
+    // Configure Q, K head broadcast mode for GGML_OP_GATED_DELTA_NET:
+    //   0 (default) = tiled (head_id % H_k)
+    //   1           = interleaved (head_id / (H_v / H_k))
+    GGML_API void ggml_gated_delta_net_set_bcast(
+            struct ggml_tensor * tensor,
+            int32_t              bcast_type);
+
     // tensor shapes (S_k == S_v, H_v % H_k == 0):
     //   q, k  : [S_k, H_k, n_tokens, n_seqs]
     //   v     : [S_v, H_v, n_tokens, n_seqs]

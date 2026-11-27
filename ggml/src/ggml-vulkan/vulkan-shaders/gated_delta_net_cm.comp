@@ -339,7 +339,8 @@ void main() {
     const uint tid     = gl_LocalInvocationID.x;
     const uint v0      = gl_WorkGroupID.x * V;
 
-    const uint iq1 = head_id % p.neq1;
+    const uint neq1_val = p.neq1 & 0x7FFFFFFFu;
+    const uint iq1 = ((p.neq1 & 0x80000000u) != 0u) ? (head_id / (p.H / neq1_val)) : (head_id % neq1_val);
     const uint iq3 = seq_id / p.rq3;
 
     const uint state_base = (seq_id * p.H + head_id) * (D * D);

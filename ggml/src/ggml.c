@@ -6611,6 +6611,12 @@ static struct ggml_tensor * ggml_gated_delta_net_impl(
     return result;
 }
 
+void ggml_gated_delta_net_set_bcast(struct ggml_tensor * tensor, int32_t bcast_type) {
+    GGML_ASSERT(tensor->op == GGML_OP_GATED_DELTA_NET);
+    GGML_ASSERT(bcast_type == 0 || bcast_type == 1);
+    ggml_set_op_params_i32(tensor, 3, bcast_type);
+}
+
 struct ggml_tensor * ggml_gated_delta_net_ext(
         struct ggml_context * ctx,
         struct ggml_tensor  * q,

@@ -123,7 +123,8 @@ void main() {
     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col = (gl_WorkGroupID.z * NSG + gl_SubgroupID) * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
-    const uint iq1 = head_id % neq1;
+    const uint neq1_val = neq1 & 0x7FFFFFFFu;
+    const uint iq1 = ((neq1 & 0x80000000u) != 0u) ? (head_id / (H / neq1_val)) : (head_id % neq1_val);
     const uint iq3 = seq_id / rq3;
 
     const uint state_size = S_V * S_V;
