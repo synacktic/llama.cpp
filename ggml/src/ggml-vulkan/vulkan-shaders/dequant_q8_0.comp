@@ -5,38 +5,77 @@
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer A {block_q8_0 data_a[];};
-layout (binding = 1) writeonly buffer D {D_TYPE data_b[];};
+layout (binding = 0) readonly buffer A_U32 {uint data_a_u32[];};
+layout (binding = 1) writeonly buffer D_U32V2 {uvec2 data_b_u32v2[];};
 
 void main() {
-    const uint i = gl_WorkGroupID.x * 4 + gl_LocalInvocationID.x / 64;
-
-    const uint tid = gl_LocalInvocationID.x % 64;
-    const uint il  = tid/32;
-    const uint ir  = tid%32;
-    const uint ib = 32*i + ir;
-    if (ib >= p.nel / 32) {
-        return;
-    }
-
+    // 16 contiguous lanes process a pair of block_q8_0 (68 bytes = 17 uint32s):
+    // lanes 0..7 -> even block (4 elements/lane), lanes 8..15 -> odd block (4 elements/lane).
+    // 256 threads x 4 iters = 128 blocks = 4096 elements per workgroup (matches {256*16, 1, 1}).
+    const uint tid16 = gl_LocalInvocationID.x & 15u;
+    const uint lane8 = tid16 & 7u;
+    const uint pair_in_iter = gl_LocalInvocationID.x >> 4u;
+    const uint nblocks = p.nel >> 5u;
 #ifdef DEQUANT_TRANSPOSE
-    // read [HS, NH, KV, NS], write [HS, KV, NH, NS]
-    const uint HS = p.M, NH = p.K, KVn = p.stride_a;
-    const uint e0 = ib * 32;
-    const uint b_idx = (e0 % HS)
-                     + ((e0 / (HS * NH)) % KVn) * HS
-                     + ((e0 / HS) % NH) * (HS * KVn)
-                     + (e0 / (HS * NH * KVn)) * (HS * KVn * NH)
-                     + 16 * il;
-#else
-    const uint b_idx = 1024*i + 32*ir + 16*il;
+    const uint HS_b = p.M >> 5u;
+    const uint NH   = p.K;
+    const uint KVn  = p.stride_a;
 #endif
 
-    const float d = float(data_a[ib].d);
+    [[unroll]] for (uint iter = 0u; iter < 4u; ++iter) {
+        const uint ib_pair = gl_WorkGroupID.x * 64u + iter * 16u + pair_in_iter;
+        const uint ib = (ib_pair << 1u) + (tid16 >> 3u);
+        if (ib >= nblocks) {
+            return;
+        }
 
-    const uint q_idx = 16*il;
+        float d;
+        vec4 q;
+        if ((ib_pair << 1u) + 1u < nblocks) {
+            const uint base_u32 = ib_pair * 17u;
+            const uint w1 = data_a_u32[base_u32 + tid16 + 1u];
+            uint qs_u32;
+            if (tid16 < 8u) {
+                const uint w0 = data_a_u32[base_u32 + tid16];
+                qs_u32 = (w0 >> 16u) | (w1 << 16u);
+                d = unpackHalf2x16(data_a_u32[base_u32]).x;
+            } else {
+                qs_u32 = w1;
+                d = unpackHalf2x16(data_a_u32[base_u32 + 8u]).y;
+            }
+            q = vec4(
+                float(bitfieldExtract(int(qs_u32),  0, 8)),
+                float(bitfieldExtract(int(qs_u32),  8, 8)),
+                float(bitfieldExtract(int(qs_u32), 16, 8)),
+                float(bitfieldExtract(int(qs_u32), 24, 8))
+            );
+        } else {
+            const uint q_off = lane8 << 2u;
+            d = float(data_a[ib].d);
+            q = vec4(
+                float(data_a[ib].qs[q_off + 0u]),
+                float(data_a[ib].qs[q_off + 1u]),
+                float(data_a[ib].qs[q_off + 2u]),
+                float(data_a[ib].qs[q_off + 3u])
+            );
+        }
 
-    [[unroll]] for (uint l = 0; l < 16; l += 2) {
-        data_b[b_idx + l    ] = D_TYPE(d * data_a[ib].qs[q_idx + l    ]);
-        data_b[b_idx + l + 1] = D_TYPE(d * data_a[ib].qs[q_idx + l + 1]);
+        const vec4 v = d * q;
+
+#ifdef DEQUANT_TRANSPOSE
+        // read [HS, NH, KV, NS], write [HS, KV, NH, NS] (in 32-element block units)
+        const uint q1 = ib / HS_b;
+        const uint r1 = ib - q1 * HS_b;
+        const uint q2 = q1 / NH;
+        const uint r2 = q1 - q2 * NH;
+        const uint q3 = q2 / KVn;
+        const uint r3 = q2 - q3 * KVn;
+        const uint out_blk = r1 + HS_b * (r3 + KVn * (r2 + NH * q3));
+        const uint out_v4 = (out_blk << 3u) + lane8;
+#else
+        const uint out_v4 = (ib << 3u) + lane8;
+#endif
+
+        data_b_u32v2[out_v4] = uvec2(packHalf2x16(v.xy), packHalf2x16(v.zw));
     }
 }
