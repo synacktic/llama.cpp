@@ -1482,7 +1482,7 @@ public:
             if (has_markov_context) {
                 draw_seed[seq_id] = -1;
             }
-            ema_acc[seq_id] = 0.75f;
+            ema_acc[seq_id] = 0.65f;
             last_draft_n[seq_id] = 0;
             skip_rem[seq_id] = 0;
             skip_len[seq_id] = 0;
@@ -1497,7 +1497,7 @@ public:
             return;
         }
         static const char * adapt_min_env = getenv("LLAMA_DSPARK_ADAPT_MIN");
-        const float adapt_min = adapt_min_env ? (float) atof(adapt_min_env) : (has_markov_context ? 0.50f : 0.0f);
+        const float adapt_min = adapt_min_env ? (float) atof(adapt_min_env) : (has_markov_context ? 0.62f : 0.0f);
         if (adapt_min <= 0.0f || is_other) {
             last_draft_n[seq_id] = 0;
             return;
@@ -1508,8 +1508,9 @@ public:
             return;
         }
         const float rate = std::min(1.0f, (float) n_accepted / (float) dn);
-        // Lower threshold at deep context where KV cache amortization makes smaller acceptance profitable
-        const float thresh = last_pos0[seq_id] >= 32768 ? adapt_min * 0.65f : adapt_min;
+        // On bandwidth-bound MoEs (e.g. Inkling 128x8), batch-verify expert fan-out + KV cost scales worse
+        // than single-token decode at deep context, so raise (not lower) the acceptance cutoff at >=32K.
+        const float thresh = last_pos0[seq_id] >= 32768 ? std::min(0.75f, adapt_min * 1.15f) : adapt_min;
         if (skip_len[seq_id] > 0 && rate > thresh) {
             ema_acc[seq_id] = std::max(ema_acc[seq_id], 0.5f * (ema_acc[seq_id] + rate));
         } else {
@@ -1517,7 +1518,7 @@ public:
         }
         if (ema_acc[seq_id] < thresh) {
             static const int32_t base_skip = getenv("LLAMA_DSPARK_ADAPT_SKIP") ? std::max(1, atoi(getenv("LLAMA_DSPARK_ADAPT_SKIP"))) : 12;
-            skip_len[seq_id] = skip_len[seq_id] > 0 ? std::min(base_skip * 2, skip_len[seq_id] * 2) : base_skip;
+            skip_len[seq_id] = skip_len[seq_id] > 0 ? std::min(base_skip * 4, skip_len[seq_id] * 2) : base_skip;
             skip_rem[seq_id] = skip_len[seq_id];
         } else {
             skip_len[seq_id] = 0;
