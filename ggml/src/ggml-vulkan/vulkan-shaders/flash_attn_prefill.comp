@@ -79,6 +79,7 @@ layout (constant_id = 14) const uint gqa_fold = 1;
 #define PARTIAL_ROW_MASK_BIT (1 << 2)
 #define INTEL_GPU_BIT (1 << 3)
 #define INDEXED_BIAS_BIT (1 << 4)
+#define MASK_SHMEM_128_BIT (1 << 5)
 #define SINK_ENABLE_BIT (1 << 16)
 #define SINK_PER_TOK_BIT (1 << 17)
 
@@ -101,9 +102,10 @@ const uint v_vert_groups = step_p / TK;
 const uint v_hori_groups = loadv_sg / v_vert_groups;
 const uint v_loops = (HSV / TM + v_hori_groups - 1) / v_hori_groups;
 const bool v_boundary_check = HSV % (v_hori_groups * TM) != 0;
-const uint m_vert_groups = folded_row_wg / SubGroupSize;
-const uint m_hori_groups = sg_count / m_vert_groups;
-const uint m_loops = (step_p + m_hori_groups - 1) / m_hori_groups;
+const uint m_v4_total = (folded_row_wg * step_p) / 4u;
+const uint m_v4_loops = (m_v4_total + WorkGroupSize - 1u) / WorkGroupSize;
+const uint m_s_total = folded_row_wg * step_p;
+const uint m_s_loops = (m_s_total + WorkGroupSize - 1u) / WorkGroupSize;
 
 const uint matq_count = q_reg / TK;
 const uint q_shmem = HSK - q_reg;
@@ -113,11 +115,12 @@ const uint max_q_reg_staging = shmem_size / 2 / Wr;
 const bool intel_gpu = (Flags & INTEL_GPU_BIT) != 0;
 const bool k_in_shmem = HSK <= 576;
 const bool v_in_shmem = HSK <= 128 && HSV <= 128;
-const bool mask_in_shmem = folded_row_wg <= 64;
+const uint mask_shmem_max_rows = ((Flags & MASK_SHMEM_128_BIT) != 0) ? 128u : 64u;
+const bool mask_in_shmem = folded_row_wg <= mask_shmem_max_rows;
 
 const uint oobsh_staging_size = sg_count * TM * TK;
 const uint qsh_size = Wr * q_shmem;
-const uint ksh_size = k_in_shmem ? (k_loops * k_loop_col) : oobsh_staging_size;
+const uint ksh_size = k_in_shmem ? (step_p * HSK) : oobsh_staging_size;
 const uint msh_size = mask_in_shmem ? (folded_row_wg * step_p) : 0;
 const uint psh_size = Wr * step_p;
 const uint vsh_size = v_in_shmem ? (step_p * HSV) : 0;
@@ -131,6 +134,7 @@ const uint psh_base = (vsh_base + vsh_size) / 2;
 const uint ksh_base = (psh_base + psh_size) * 2;
 const uint pvsh_base = ksh_base / 2;
 const uint msh_base = ksh_base + ksh_size;
+const uint valid_u32_base = (msh_base + msh_size) / 2u;
 const uint vsh_oob_staging_base = ksh_base / 4;
 
 const uint sg_mat_reduce = SubGroupSize / TN;
@@ -161,6 +165,10 @@ shared shf16m2x4_alias {
     f16mat2x4 M2x4sh[shmem_size / 16];
 } F16M2x4Poolsh;
 
+shared sh_u32_alias {
+    uint U32sh[shmem_size / 4];
+} U32Poolsh;
+
 shared shi32v4_alias {
     ivec4 I32V4sh[shmem_size / 16];
 } I32V4Poolsh;
@@ -182,14 +190,13 @@ void main() {
     const uint batch_v_idx = batch_idx / batch_v_ratio;
     const uint batch_mask_idx = batch_idx % p.nem3;
     const uint sg = gl_SubgroupID;
+    const uint wg_lane = sg * SubGroupSize + lane;
     const uint batch_mask_stride = p.nek1 * p.nem1 * p.nem2;
     uint sg_v_r = sg / v_vert_groups;
     const uint sg_v_c = sg % v_vert_groups;
     if (qk_sg < sg_count && sg >= qk_sg) {
         sg_v_r -= qk_sg / v_vert_groups;
     }
-    const uint sg_m_c = sg % m_hori_groups;
-    const uint sg_m_r = sg / m_hori_groups;
     const uint sg_o_c = sg / qk_sg;
     const uint sg_o_r = sg % qk_sg;
     const uint sg_o_r_h = sg_o_r % gqa_fold;
@@ -216,27 +223,14 @@ void main() {
     } else {
         v_offset = v_base + sg_o_c * Bc;
     }
-    uint m_offset;
-    bool mask_in_boundary;
-    if (mask_in_shmem) {
-        m_offset = out_r * folded_row_wg + sg_m_r * SubGroupSize + lane;
-        mask_in_boundary = m_offset < p.nem1;
-        m_offset = min(m_offset, p.nem1 - 1);
-        m_offset = m_offset * p.nek1 + batch_mask_idx * batch_mask_stride + head_mask_idx * p.nek1 * p.nem1;
-        if (seq_boundary_check) {
-            m_offset += sg_m_c;
-        } else if (m_loops % 4 == 0) {
-            m_offset = m_offset / 4 + sg_m_c;
-        } else if (m_loops % 2 == 0) {
-            m_offset = m_offset / 2 + sg_m_c;
-        } else {
-            m_offset += sg_m_c;
-        }
-    } else {
+    const uint m_head_base = batch_mask_idx * batch_mask_stride + head_mask_idx * p.nek1 * p.nem1;
+    uint m_offset = 0;
+    bool mask_in_boundary = true;
+    if (!mask_in_shmem) {
         m_offset = out_r * folded_row_wg + sg_o_r_row * TN + lane_c;
         mask_in_boundary = m_offset < p.nem1;
         m_offset = min(m_offset, p.nem1 - 1);
-        m_offset = m_offset * p.nek1 + batch_mask_idx * batch_mask_stride + lane_r * softmax_loops + head_mask_idx * p.nek1 * p.nem1;
+        m_offset = m_offset * p.nek1 + m_head_base + lane_r * softmax_loops;
         if (!seq_boundary_check) {
             m_offset /= 4;
         }
@@ -259,7 +253,6 @@ void main() {
     const uint o_offset = (batch_idx * p.nb3 + out_r * folded_row_wg * o_dim + (head_q_idx * gqa_fold + sg_o_r_h) * HSV +
                            sg_o_r_row * TN * o_dim + sg_o_c * Bc + lane_c * o_dim) / 4 + lane_r;
     const uint vsh_offset = sg_v_c * TK * HSV + sg_v_r * TM * TK + vsh_base;
-    const uint msh_store_offset = (sg_m_r * SubGroupSize + lane) * step_p + msh_base;
     const uint msh_load_offset = sg_o_r_row * TN * step_p + lane_c * step_p + lane_r * softmax_loops + msh_base;
     const uint psh_load_offset = psh_base + sg * TN * step_p + lane_c * step_p + lane_r * softmax_loops;
     const uint psh_store_offset = (psh_base + sg * TN * step_p + lane_c * step_p) * 2 + lane_r * softmax_loops;
@@ -374,7 +367,15 @@ void main() {
     float Lf = 0;
     int last_bin = -1;
     float last_bias = 0.0f;
+    if (mask_in_shmem && !seq_boundary_check) {
+        if (wg_lane < 3u) {
+            U32Poolsh.U32sh[valid_u32_base + wg_lane] = 0u;
+        }
+        barrier();
+    }
     for (uint loop = 0; loop < loop_count; ++loop) {
+        const uint p_start = loop * step_p;
+        const uint valid_slot = loop % 3u;
         if (k_in_shmem) {
             if (k_boundary_check) {
                 [[unroll]] for (uint idx = 0; idx < k_loops; ++idx) {
@@ -409,34 +410,60 @@ void main() {
 
         if (mask_in_shmem) {
             if (seq_boundary_check) {
-                [[unroll]] for (uint idx = 0; idx < m_loops; ++idx) {
-                    if (idx * m_hori_groups + loop * step_p + sg_m_c < p.nek1) {
-                        F16Poolsh.F16sh[msh_store_offset + sg_m_c + idx * m_hori_groups] = mask_row_valid ? data_m[m_offset] : float16_t(0.0f);
-                        m_offset += m_hori_groups;
-                    } else {
-                        F16Poolsh.F16sh[msh_store_offset + sg_m_c + idx * m_hori_groups] = NEG_F16_MAX_OVER_2;
+                [[unroll]] for (uint idx = 0; idx < m_s_loops; ++idx) {
+                    const uint fidx = idx * WorkGroupSize + wg_lane;
+                    if (fidx < m_s_total) {
+                        const uint mr = fidx / step_p;
+                        const uint mc = fidx % step_p;
+                        const uint g_mr = out_r * folded_row_wg + mr;
+                        const bool row_ok = !partial_row_mask || (g_mr < p.nem1);
+                        float16_t mv;
+                        if (p_start + mc < p.nek1) {
+                            mv = row_ok ? data_m[m_head_base + min(g_mr, p.nem1 - 1u) * p.nek1 + p_start + mc] : float16_t(0.0);
+                        } else {
+                            mv = NEG_F16_MAX_OVER_2;
+                        }
+                        F16Poolsh.F16sh[msh_base + fidx] = mv;
                     }
                 }
-            } else if (m_loops % 4 == 0) {
-                [[unroll]] for (uint idx = 0; idx < m_loops / 4; ++idx) {
-                    F16V4Poolsh.F16V4sh[msh_store_offset / 4 + sg_m_c + idx * m_hori_groups] =
-                        mask_row_valid ? data_mv4[m_offset] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
-                    m_offset += m_hori_groups;
-                }
-            } else if (m_loops % 2 == 0) {
-                [[unroll]] for (uint idx = 0; idx < m_loops / 2; ++idx) {
-                    F16V2Poolsh.F16V2sh[msh_store_offset / 2 + sg_m_c + idx * m_hori_groups] = mask_row_valid ? data_mv2[m_offset] : f16vec2(0.0f, 0.0f);
-                    m_offset += m_hori_groups;
-                }
             } else {
-                [[unroll]] for (uint idx = 0; idx < m_loops; ++idx) {
-                    F16Poolsh.F16sh[msh_store_offset + sg_m_c + idx * m_hori_groups] = mask_row_valid ? data_m[m_offset] : float16_t(0.0f);
-                    m_offset += m_hori_groups;
+                const uint step_p_v4 = step_p / 4u;
+                bool local_valid = false;
+                [[unroll]] for (uint idx = 0; idx < m_v4_loops; ++idx) {
+                    const uint fidx = idx * WorkGroupSize + wg_lane;
+                    if (fidx < m_v4_total) {
+                        const uint mr = fidx / step_p_v4;
+                        const uint mc4 = fidx % step_p_v4;
+                        const uint g_mr = out_r * folded_row_wg + mr;
+                        const bool row_ok = !partial_row_mask || (g_mr < p.nem1);
+                        const uint g_off4 = (m_head_base + min(g_mr, p.nem1 - 1u) * p.nek1 + p_start) / 4u + mc4;
+                        const f16vec4 mv4 = row_ok ? data_mv4[g_off4] : f16vec4(0.0);
+                        F16V4Poolsh.F16V4sh[msh_base / 4u + fidx] = mv4;
+                        const float16_t mh = max(max(mv4.x, mv4.y), max(mv4.z, mv4.w));
+                        local_valid = local_valid || (mh >= float16_t(-65504.0));
+                    }
+                }
+                if (subgroupAny(local_valid) && lane == 0u) {
+                    atomicOr(U32Poolsh.U32sh[valid_u32_base + valid_slot], 1u);
                 }
             }
         }
 
         barrier();
+
+        if (mask_in_shmem && !seq_boundary_check) {
+            const bool any_valid = (U32Poolsh.U32sh[valid_u32_base + valid_slot] != 0u);
+            if (wg_lane == 0u) {
+                U32Poolsh.U32sh[valid_u32_base + ((loop + 2u) % 3u)] = 0u;
+            }
+            if (!any_valid) {
+                if (indexed_bias && (qk_sg == sg_count || sg < qk_sg)) {
+                    bidx_offset += step_p / 4u;
+                }
+                v_offset += p.nbv1 * step_p;
+                continue;
+            }
+        }
         if (qk_sg == sg_count || sg < qk_sg) {
             {
                 coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> PMat[matp_count];
@@ -536,16 +563,20 @@ void main() {
 
             bool all_masked = false;
             if (mask_in_shmem) {
-                float m_hi = NEG_FLT_MAX_OVER_2;
-                [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
-                    const float mv = float(F16Poolsh.F16sh[msh_load_offset + idx]);
-                    Pf[idx] += mv;
+                f16vec4 m_hi4 = f16vec4(NEG_F16_MAX_OVER_2);
+                [[unroll]] for (uint idx = 0; idx < softmax_loops / 4; ++idx) {
+                    const f16vec4 mv4 = F16V4Poolsh.F16V4sh[msh_load_offset / 4u + idx];
                     if (indexed_bias) {
-                        m_hi = max(m_hi, mv);
+                        m_hi4 = max(m_hi4, mv4);
                     }
+                    Pf[4u * idx + 0u] += float(mv4.x);
+                    Pf[4u * idx + 1u] += float(mv4.y);
+                    Pf[4u * idx + 2u] += float(mv4.z);
+                    Pf[4u * idx + 3u] += float(mv4.w);
                 }
                 if (indexed_bias) {
-                    all_masked = subgroupAll(m_hi < -65504.0f);
+                    const float16_t m_hi = max(max(m_hi4.x, m_hi4.y), max(m_hi4.z, m_hi4.w));
+                    all_masked = subgroupAll(m_hi < float16_t(-65504.0));
                 }
             } else {
                 if (seq_boundary_check) {

@@ -16383,6 +16383,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_perf() {
                                                     GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
     test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 32768, 1024, true, true, 0.0f, 0.0f, GGML_PREC_F32,
                                                     GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}, false, false, 0, 0, 24));
+    // inkling2 real mask_heads=1 (full 32K + SWA 1536, 8x3 GQA) & qwen3.6 causal d=0 (kv=1024)
+    for (ggml_type kvt : {GGML_TYPE_F16, GGML_TYPE_Q8_0}) {
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 32768, 1024, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 1));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1536, 1024, true, true, 0.0f, 0.0f, GGML_PREC_F32,
+                                                        kvt, kvt, {0, 2, 1, 3}, false, false, 0, 0, 1));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1024, 1024, true, false, 0.0f, 0.0f, GGML_PREC_F32,
+                                                    GGML_TYPE_F16, GGML_TYPE_F16, {0, 2, 1, 3}));
     // top-3 prefill matmuls (n = ubatch tokens): MoE experts of qwen3.6 (256x8, q4_K/q6_K), coder-next (512x10, q3_K/q4_K/q5_K),
     // inkling2 (128x8, iq4_nl), plus dense references
     for (int64_t n : {512, 1024, 2048}) {

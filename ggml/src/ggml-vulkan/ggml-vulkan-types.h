@@ -468,10 +468,11 @@ struct vk_xe_fa_pipeline_state {
     bool k_q8 = false; // decode: q8_0 K read directly (byte strides)
     bool v_q8 = false; // decode: q8_0 V read directly (byte strides)
     bool indexed_bias = false; // prefill: native indexed relative-position bias
+    bool split_d = false; // prefill: Xe2/Xe3 Split-D Q*K + V in SLM
 
     bool operator<(const vk_xe_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, k_q8, v_q8, indexed_bias) <
-               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.k_q8, b.v_q8, b.indexed_bias);
+        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, k_q8, v_q8, indexed_bias, split_d) <
+               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.k_q8, b.v_q8, b.indexed_bias, b.split_d);
     }
 };
 

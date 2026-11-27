@@ -1,0 +1,672 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shared_memory_block : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+
+// Intel Xe2/Xe3 SIMD16 2-way Split-D Flash Attention Prefill (top3-hillclimb).
+// - sg_o_c in {0, 1} split HSK in half (zero Q shmem; sg_o_c=0 keeps its PMat in registers so only
+//   1 copy of P partials is ever stored to SLM, allowing Wr=128 & step_p=32 within 48 KB SLM).
+// - When o_sg_cols > 2 (D=256: o_sg_cols=4), sg_o_c in {2, 3} transpose-stage V into RowMajor SLM
+//   in parallel with Q*K so V loads are latency-hidden and P*V uses fast RowMajor SLM coopMatLoad.
+layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer Q {float data_q[];};
+layout (binding = 0) readonly buffer QM2x4 {mat2x4 data_qm2x4[];};
+layout (binding = 1) readonly buffer K {float16_t data_k[];};
+layout (binding = 1) readonly buffer KM2x4 {f16mat2x4 data_km2x4[];};
+layout (binding = 2) readonly buffer V {float16_t data_v[];};
+layout (binding = 2) readonly buffer VV4 {f16vec4 data_vv4[];};
+layout (binding = 3) readonly buffer M {float16_t data_m[];};
+layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
+layout (binding = 4) readonly buffer S {float data_s[];};
+layout (binding = 5) buffer OV4 {vec4 data_ov4[];};
+layout (binding = 6) readonly buffer BT {float data_bt[];};
+layout (binding = 6) readonly buffer BTV4 {vec4 data_btv4[];};
+layout (binding = 7) readonly buffer BI {int data_bi[];};
+layout (binding = 7) readonly buffer BIV4 {ivec4 data_biv4[];};
+
+layout (push_constant) uniform parameter
+{
+    uint neq1;
+    uint neq2;
+    uint neq3;
+    uint nek1;
+    uint nek2;
+    uint nek3;
+    uint nev2;
+    uint nev3;
+    uint nem1;
+    uint nem2;
+    uint nem3;
+    uint nbq1;
+    uint nbq2;
+    uint nbk1;
+    uint nbk2;
+    uint nbv1;
+    uint nbv2;
+    uint nbq3;
+    uint nbk3;
+    uint nbv3;
+    uint nb3;
+    uint flag;
+    float scale;
+    uint n_bias_bins;
+} p;
+
+layout (constant_id = 0) const uint WorkGroupSize = 512;
+layout (constant_id = 1) const uint Wr = 128;
+layout (constant_id = 2) const uint Bc = 64;
+layout (constant_id = 3) const uint HSK = 256;
+layout (constant_id = 4) const uint HSV = 256;
+layout (constant_id = 5) const uint qk_ratio = 8;
+layout (constant_id = 6) const uint step_p = 32;
+layout (constant_id = 7) const uint TM = 8;
+layout (constant_id = 8) const uint TN = 16;
+layout (constant_id = 9) const uint shmem_size = 42496;
+layout (constant_id = 10) const uint Flags = 0;
+layout (constant_id = 11) const uint gqa_fold = 8;
+
+#define UNALIGNED_SEQ_LEN_BIT (1 << 0)
+#define UNALIGNED_Q_STRIDE_BIT (1 << 1)
+#define PARTIAL_ROW_MASK_BIT (1 << 2)
+#define INDEXED_BIAS_BIT (1 << 4)
+#define SINK_ENABLE_BIT (1 << 16)
+#define SINK_PER_TOK_BIT (1 << 17)
+
+const bool aligned_q_stride = (Flags & UNALIGNED_Q_STRIDE_BIT) == 0;
+const bool seq_boundary_check = (Flags & UNALIGNED_SEQ_LEN_BIT) != 0;
+const bool partial_row_mask = (Flags & PARTIAL_ROW_MASK_BIT) != 0;
+const bool indexed_bias = (Flags & INDEXED_BIAS_BIT) != 0;
+
+const uint SubGroupSize = 16;
+const uint TK = 16;
+const uint CM1_ELEMS = 8; // (TM * TN) / SubGroupSize for Xe2/Xe3 8x16 f32 coopmat
+const uint sg_count = WorkGroupSize / SubGroupSize;
+const uint qk_sg = Wr / TN;
+const uint o_sg_cols = sg_count / qk_sg;
+const uint qk_split = 2u;
+const bool overlap_v = o_sg_cols > qk_split;
+const uint d_per_sg = HSK / qk_split;
+const uint matq_local = d_per_sg / TK;
+const uint matp_count = step_p / TM;
+const uint mato_count = Bc / TM;
+const uint acc_count = (mato_count % 2 == 0) ? 2 : 1;
+const uint folded_row_wg = Wr / gqa_fold;
+const bool mask_in_shmem = (folded_row_wg * step_p) <= 1024u;
+
+// SLM layout (all region bases are 16-byte aligned = multiples of 8 fp16 / 4 f32):
+// Region A [0 .. size_A): Q prologue staging, K tile, and 1-copy P partial from sg_o_c == 1
+const uint qsh_pro_bytes = qk_split * qk_sg * TN * TK * 2u;
+const uint ksh_bytes = step_p * HSK * 2u;
+const uint psh_red_bytes = Wr * step_p * 4u;
+const uint kp_max_bytes = (ksh_bytes > psh_red_bytes) ? ksh_bytes : psh_red_bytes;
+const uint size_A_bytes = (qsh_pro_bytes > kp_max_bytes) ? qsh_pro_bytes : kp_max_bytes;
+
+// Region B: final fp16 P [Wr, step_p]
+const uint off_B_bytes = size_A_bytes;
+const uint size_B_bytes = Wr * step_p * 2u;
+
+// Region C: V tile transposed [step_p/TK][HSV/TM][TM x TK] RowMajor in fp16
+const uint off_C_bytes = off_B_bytes + size_B_bytes;
+const uint size_C_bytes = step_p * HSV * 2u;
+
+// Region D: eMf [Wr] in f32
+const uint off_D_bytes = off_C_bytes + size_C_bytes;
+const uint size_D_bytes = Wr * 4u;
+
+// Region E: mask [folded_row_wg, step_p] in fp16 (when mask_in_shmem) + 16B for 3-slot valid ring
+const uint off_E_bytes = off_D_bytes + size_D_bytes;
+const uint size_E_bytes = mask_in_shmem ? (folded_row_wg * step_p * 2u) : 0u;
+const uint valid_u32_base = (off_E_bytes + size_E_bytes) / 4u;
+
+const uint psh_fp16_base = off_B_bytes / 2u;
+const uint vsh_base = off_C_bytes / 2u;
+const uint emfsh_base = off_D_bytes / 4u;
+const uint msh_base = off_E_bytes / 2u;
+
+const uint kv_m2x4_total = (step_p * HSK) / 8u;
+const uint kv_loops = (kv_m2x4_total + WorkGroupSize - 1u) / WorkGroupSize;
+const bool kv_exact = (kv_m2x4_total % WorkGroupSize) == 0u;
+
+const uint v_loader_sgs = overlap_v ? (sg_count - qk_split * qk_sg) : sg_count;
+const uint v_tiles_total = (step_p / TK) * (HSV / TM);
+const uint v_tile_loops = (v_tiles_total + v_loader_sgs - 1u) / v_loader_sgs;
+const bool v_tiles_exact = (v_tiles_total % v_loader_sgs) == 0u;
+
+const uint m_v4_total = (folded_row_wg * step_p) / 4u;
+const uint m_v4_loops = (m_v4_total + WorkGroupSize - 1u) / WorkGroupSize;
+const uint m_s_total = folded_row_wg * step_p;
+const uint m_s_loops = (m_s_total + WorkGroupSize - 1u) / WorkGroupSize;
+
+shared sh_f32 {
+    float F32sh[shmem_size / 4];
+} F32Poolsh;
+
+shared sh_f32v4 {
+    vec4 F32V4sh[shmem_size / 16];
+} F32V4Poolsh;
+
+shared sh_u32 {
+    uint U32sh[shmem_size / 4];
+} U32Poolsh;
+
+shared sh_f16 {
+    float16_t F16sh[shmem_size / 2];
+} F16Poolsh;
+
+shared sh_f16v4 {
+    f16vec4 F16V4sh[shmem_size / 8];
+} F16V4Poolsh;
+
+shared sh_f16m2x4 {
+    f16mat2x4 M2x4sh[shmem_size / 16];
+} F16M2x4Poolsh;
+
+shared sh_i32v4 {
+    ivec4 I32V4sh[shmem_size / 16];
+} I32V4Poolsh;
+
+void stage_v_tiles(const uint v_base, const uint p_start, const bool is_last, const uint v_sg, const uint lane) {
+    const uint v_row_tiles = HSV / TM;
+    [[unroll]] for (uint vt = 0; vt < v_tile_loops; ++vt) {
+        const uint tile = vt * v_loader_sgs + v_sg;
+        if (v_tiles_exact || tile < v_tiles_total) {
+            const uint tc = tile / v_row_tiles;
+            const uint tr = tile % v_row_tiles;
+            const uint vsh_tile = vsh_base + tc * HSV * TK + tr * TM * TK;
+            if (is_last) {
+                const uint g_pos = p_start + tc * TK + lane;
+                const bool pos_ok = g_pos < p.nek1;
+                const uint g_v4 = (v_base + g_pos * p.nbv1 + tr * TM) / 4u;
+                const f16vec4 v0 = pos_ok ? data_vv4[g_v4 + 0u] : f16vec4(0.0);
+                const f16vec4 v1 = pos_ok ? data_vv4[g_v4 + 1u] : f16vec4(0.0);
+                F16Poolsh.F16sh[vsh_tile + 0u * TK + lane] = v0.x;
+                F16Poolsh.F16sh[vsh_tile + 1u * TK + lane] = v0.y;
+                F16Poolsh.F16sh[vsh_tile + 2u * TK + lane] = v0.z;
+                F16Poolsh.F16sh[vsh_tile + 3u * TK + lane] = v0.w;
+                F16Poolsh.F16sh[vsh_tile + 4u * TK + lane] = v1.x;
+                F16Poolsh.F16sh[vsh_tile + 5u * TK + lane] = v1.y;
+                F16Poolsh.F16sh[vsh_tile + 6u * TK + lane] = v1.z;
+                F16Poolsh.F16sh[vsh_tile + 7u * TK + lane] = v1.w;
+            } else {
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> Vt;
+                coopMatLoad(Vt, data_v, v_base + (p_start + tc * TK) * p.nbv1 + tr * TM, p.nbv1, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatStore(Vt, F16Poolsh.F16sh, vsh_tile, TK, gl_CooperativeMatrixLayoutRowMajor);
+            }
+        }
+    }
+}
+
+void main() {
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg = gl_SubgroupID;
+    const uint wg_lane = sg * SubGroupSize + lane;
+
+    const uint pv_ratio = p.neq2 / p.nev2;
+    const uint head_q_idx = gl_WorkGroupID.x;
+    const uint head_k_idx = (head_q_idx * gqa_fold) / qk_ratio;
+    const uint head_v_idx = (head_q_idx * gqa_fold) / pv_ratio;
+    const uint out_r = gl_WorkGroupID.y;
+    const uint batch_idx = gl_WorkGroupID.z;
+    const uint batch_k_idx = batch_idx / (p.neq3 / p.nek3);
+    const uint batch_v_idx = batch_idx / (p.neq3 / p.nev3);
+    const uint head_mask_idx = head_q_idx % p.nem2;
+    const uint batch_mask_idx = batch_idx % p.nem3;
+    const uint batch_mask_stride = p.nek1 * p.nem1 * p.nem2;
+
+    const uint sg_o_r = sg % qk_sg;
+    const uint sg_o_c = sg / qk_sg;
+    const uint sg_o_r_h = sg_o_r % gqa_fold;
+    const uint sg_o_r_row = sg_o_r / gqa_fold;
+    const uint head_q = head_q_idx * gqa_fold + sg_o_r_h;
+
+    const uint q_row_raw = out_r * folded_row_wg + sg_o_r_row * TN + lane;
+    const uint q_row_clamped = min(q_row_raw, p.neq1 - 1u);
+
+    // Prologue: sg_o_c in {0, 1} load their [HSK/2 x TN] slice of Q into registers via transient Region A scratch.
+    coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> QMat[matq_local];
+    if (sg_o_c < qk_split) {
+        const uint d_start = sg_o_c * d_per_sg;
+        const uint q_row_base = q_row_clamped * p.nbq1 + batch_idx * p.nbq3 + head_q * p.nbq2 + d_start;
+        const uint qsh_sg_base = sg * TN * TK;
+        [[unroll]] for (uint iq = 0; iq < matq_local; ++iq) {
+            if (aligned_q_stride) {
+                const uint q_m2x4_off = (q_row_base + iq * TK) / 8u;
+                const uint dst_m2x4 = (qsh_sg_base + lane * TK) / 8u;
+                F16M2x4Poolsh.M2x4sh[dst_m2x4 + 0u] = f16mat2x4(data_qm2x4[q_m2x4_off + 0u] * p.scale);
+                F16M2x4Poolsh.M2x4sh[dst_m2x4 + 1u] = f16mat2x4(data_qm2x4[q_m2x4_off + 1u] * p.scale);
+            } else {
+                const uint q_s_off = q_row_base + iq * TK;
+                const uint dst_s = qsh_sg_base + lane * TK;
+                [[unroll]] for (uint j = 0; j < TK; ++j) {
+                    F16Poolsh.F16sh[dst_s + j] = float16_t(data_q[q_s_off + j] * p.scale);
+                }
+            }
+            subgroupBarrier();
+            coopMatLoad(QMat[iq], F16Poolsh.F16sh, qsh_sg_base, TK, gl_CooperativeMatrixLayoutColumnMajor);
+            subgroupBarrier();
+        }
+    }
+
+    float Of[Bc];
+    [[unroll]] for (uint i = 0; i < Bc; ++i) {
+        Of[i] = 0.0f;
+    }
+    if (wg_lane < 3u) {
+        U32Poolsh.U32sh[valid_u32_base + wg_lane] = 0u;
+    }
+
+    barrier();
+
+    const uint k_stride_m2x4 = p.nbk1 / 8u;
+    const uint k_base_m2x4 = (batch_k_idx * p.nbk3 + head_k_idx * p.nbk2) / 8u;
+    const uint v_base = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2;
+    const uint k_cols_m2x4 = HSK / 8u;
+
+    uint k_off[kv_loops];
+    uint ksh_m2x4[kv_loops];
+    [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
+        const uint fidx = idx * WorkGroupSize + wg_lane;
+        const uint r = fidx / k_cols_m2x4;
+        const uint c8 = fidx % k_cols_m2x4;
+        k_off[idx] = k_base_m2x4 + r * k_stride_m2x4 + c8;
+        ksh_m2x4[idx] = ((c8 >> 1u) * step_p * TK + r * TK) / 8u + (c8 & 1u);
+    }
+
+    const uint m_head_base = batch_mask_idx * batch_mask_stride + head_mask_idx * p.nek1 * p.nem1;
+    uint m_direct_off = 0u;
+    const bool mask_row_valid = !partial_row_mask || (q_row_raw < p.nem1);
+    if (!mask_in_shmem) {
+        const uint m_row_clamped = min(q_row_raw, p.nem1 - 1u);
+        m_direct_off = m_head_base + m_row_clamped * p.nek1;
+        if (!seq_boundary_check) {
+            m_direct_off /= 4u;
+        }
+    }
+
+    uint bidx_offset = 0u;
+    uint bias_tbl_base = 0u;
+    uint total_bt_elems = 0u;
+    if (indexed_bias) {
+        const uint tok_idx = batch_idx * p.neq1 + q_row_clamped;
+        bias_tbl_base = (tok_idx * p.neq2 + head_q) * p.n_bias_bins;
+        total_bt_elems = p.neq1 * p.neq2 * p.neq3 * p.n_bias_bins;
+        bidx_offset = tok_idx * p.nek1;
+        if (!seq_boundary_check) {
+            bidx_offset /= 4u;
+        }
+    }
+
+    const uint loop_count = (p.nek1 + step_p - 1u) / step_p;
+    const uint k_seq_boundary = ((p.nek1 - 1u) * p.nbk1 + batch_k_idx * p.nbk3 + head_k_idx * p.nbk2 + HSK) / 8u - 1u;
+    const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
+    const float16_t NEG_F16_MAX_OVER_2 = float16_t(NEG_FLT_MAX_OVER_2);
+    float Mf = NEG_FLT_MAX_OVER_2;
+    float Lf = 0.0f;
+    int last_bin = -1;
+    float last_bias = 0.0f;
+
+    const uint r_self = sg * TN + lane;
+    const uint msh_row_off = msh_base + (sg_o_r_row * TN + lane) * step_p;
+
+    for (uint loop = 0; loop < loop_count; ++loop) {
+        const uint p_start = loop * step_p;
+        const bool is_last = seq_boundary_check && (loop + 1u == loop_count);
+        const uint valid_slot = loop % 3u;
+
+        // Stage 1: All subgroups cooperatively load K -> Region A and mask -> Region E.
+        [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
+            if (kv_exact || (idx * WorkGroupSize + wg_lane < kv_m2x4_total)) {
+                const uint ko = is_last ? min(k_off[idx], k_seq_boundary) : k_off[idx];
+                F16M2x4Poolsh.M2x4sh[ksh_m2x4[idx]] = data_km2x4[ko];
+            }
+            k_off[idx] += step_p * k_stride_m2x4;
+        }
+
+        if (mask_in_shmem) {
+            if (seq_boundary_check) {
+                [[unroll]] for (uint idx = 0; idx < m_s_loops; ++idx) {
+                    const uint fidx = idx * WorkGroupSize + wg_lane;
+                    if (fidx < m_s_total) {
+                        const uint mr = fidx / step_p;
+                        const uint mc = fidx % step_p;
+                        const uint g_mr = out_r * folded_row_wg + mr;
+                        const bool row_ok = !partial_row_mask || (g_mr < p.nem1);
+                        float16_t mv;
+                        if (p_start + mc < p.nek1) {
+                            mv = row_ok ? data_m[m_head_base + min(g_mr, p.nem1 - 1u) * p.nek1 + p_start + mc] : float16_t(0.0);
+                        } else {
+                            mv = NEG_F16_MAX_OVER_2;
+                        }
+                        F16Poolsh.F16sh[msh_base + fidx] = mv;
+                    }
+                }
+            } else {
+                const uint step_p_v4 = step_p / 4u;
+                bool local_valid = false;
+                [[unroll]] for (uint idx = 0; idx < m_v4_loops; ++idx) {
+                    const uint fidx = idx * WorkGroupSize + wg_lane;
+                    if (fidx < m_v4_total) {
+                        const uint mr = fidx / step_p_v4;
+                        const uint mc4 = fidx % step_p_v4;
+                        const uint g_mr = out_r * folded_row_wg + mr;
+                        const bool row_ok = !partial_row_mask || (g_mr < p.nem1);
+                        const uint g_off4 = (m_head_base + min(g_mr, p.nem1 - 1u) * p.nek1 + p_start) / 4u + mc4;
+                        const f16vec4 mv4 = row_ok ? data_mv4[g_off4] : f16vec4(0.0);
+                        F16V4Poolsh.F16V4sh[msh_base / 4u + fidx] = mv4;
+                        const float16_t mh = max(max(mv4.x, mv4.y), max(mv4.z, mv4.w));
+                        local_valid = local_valid || (mh >= float16_t(-65504.0));
+                    }
+                }
+                if (subgroupAny(local_valid) && lane == 0u) {
+                    atomicOr(U32Poolsh.U32sh[valid_u32_base + valid_slot], 1u);
+                }
+            }
+        }
+
+        barrier();
+
+        if (mask_in_shmem && !seq_boundary_check) {
+            const bool any_valid = (U32Poolsh.U32sh[valid_u32_base + valid_slot] != 0u);
+            if (wg_lane == 0u) {
+                U32Poolsh.U32sh[valid_u32_base + ((loop + 2u) % 3u)] = 0u;
+            }
+            if (!any_valid) {
+                if (indexed_bias) {
+                    bidx_offset += step_p / 4u;
+                }
+                continue;
+            }
+        }
+
+        // Stage 2: sg_o_c in {0, 1} compute Q*K into plain float Pf[] (single KMat & no coopmat across barrier -> 0 spills);
+        // when overlap_v, sg_o_c >= 2 stage V -> Region C in parallel!
+        float Pf[step_p];
+        if (sg_o_c < qk_split) {
+            coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> PMat[matp_count];
+            [[unroll]] for (uint pc = 0; pc < matp_count; ++pc) {
+                PMat[pc] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+            }
+            [[unroll]] for (uint d0 = 0; d0 < matq_local; ++d0) {
+                const uint chunk = sg_o_c * matq_local + d0;
+                [[unroll]] for (uint pc = 0; pc < matp_count; ++pc) {
+                    coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> KMat;
+                    coopMatLoad(KMat, F16Poolsh.F16sh, chunk * step_p * TK + pc * TM * TK, TK, gl_CooperativeMatrixLayoutRowMajor);
+                    PMat[pc] = coopMatMulAdd(KMat, QMat[d0], PMat[pc]);
+                }
+            }
+            [[unroll]] for (uint pc = 0; pc < matp_count; ++pc) {
+                [[unroll]] for (uint e = 0; e < CM1_ELEMS; ++e) {
+                    Pf[pc * TM + e] = PMat[pc][e];
+                }
+            }
+        } else if (overlap_v) {
+            stage_v_tiles(v_base, p_start, is_last, sg - qk_split * qk_sg, lane);
+        }
+
+        barrier();
+
+        // Stage 3: Only sg_o_c == 1 stores its P partial -> Region A via vec4 (sg_o_c == 0 keeps Pf in registers!).
+        if (sg_o_c == 1u) {
+            const uint psh_row4 = ((sg_o_r * TN + lane) * step_p) / 4u;
+            [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                F32V4Poolsh.F32V4sh[psh_row4 + idx] = vec4(Pf[4u * idx + 0u], Pf[4u * idx + 1u],
+                                                           Pf[4u * idx + 2u], Pf[4u * idx + 3u]);
+            }
+        }
+        if (!overlap_v) {
+            stage_v_tiles(v_base, p_start, is_last, sg, lane);
+        }
+
+        barrier();
+
+        // Stage 4: sg < qk_sg (sg_o_c == 0) adds in-register Pf + sg_o_c==1 partial via vec4, applies mask/bias/softmax.
+        if (sg < qk_sg) {
+            const uint psh_row4 = (r_self * step_p) / 4u;
+            [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                const vec4 p1 = F32V4Poolsh.F32V4sh[psh_row4 + idx];
+                Pf[4u * idx + 0u] += p1.x;
+                Pf[4u * idx + 1u] += p1.y;
+                Pf[4u * idx + 2u] += p1.z;
+                Pf[4u * idx + 3u] += p1.w;
+            }
+
+            bool all_masked = false;
+            if (mask_in_shmem) {
+                f16vec4 m_hi4 = f16vec4(NEG_F16_MAX_OVER_2);
+                [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                    const f16vec4 mv4 = F16V4Poolsh.F16V4sh[msh_row_off / 4u + idx];
+                    if (indexed_bias) {
+                        m_hi4 = max(m_hi4, mv4);
+                    }
+                    Pf[4u * idx + 0u] += float(mv4.x);
+                    Pf[4u * idx + 1u] += float(mv4.y);
+                    Pf[4u * idx + 2u] += float(mv4.z);
+                    Pf[4u * idx + 3u] += float(mv4.w);
+                }
+                if (indexed_bias) {
+                    const float16_t m_hi = max(max(m_hi4.x, m_hi4.y), max(m_hi4.z, m_hi4.w));
+                    all_masked = subgroupAll(m_hi < float16_t(-65504.0));
+                }
+            } else {
+                if (seq_boundary_check) {
+                    [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                        if (p_start + idx < p.nek1) {
+                            Pf[idx] += mask_row_valid ? float(data_m[m_direct_off + idx]) : 0.0f;
+                        } else {
+                            Pf[idx] += NEG_FLT_MAX_OVER_2;
+                        }
+                    }
+                    m_direct_off += step_p;
+                } else {
+                    f16vec4 m_hi4 = f16vec4(NEG_F16_MAX_OVER_2);
+                    [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                        const f16vec4 mv4 = mask_row_valid ? data_mv4[m_direct_off + idx] : f16vec4(0.0);
+                        if (indexed_bias) {
+                            m_hi4 = max(m_hi4, mv4);
+                        }
+                        Pf[4u * idx + 0u] += float(mv4.x);
+                        Pf[4u * idx + 1u] += float(mv4.y);
+                        Pf[4u * idx + 2u] += float(mv4.z);
+                        Pf[4u * idx + 3u] += float(mv4.w);
+                    }
+                    if (indexed_bias) {
+                        const float16_t m_hi = max(max(m_hi4.x, m_hi4.y), max(m_hi4.z, m_hi4.w));
+                        all_masked = subgroupAll(m_hi < float16_t(-65504.0));
+                    }
+                    m_direct_off += step_p / 4u;
+                }
+            }
+
+            if (indexed_bias) {
+                if (seq_boundary_check) {
+                    [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                        if (p_start + idx < p.nek1) {
+                            const int b = data_bi[bidx_offset + idx];
+                            Pf[idx] += data_bt[bias_tbl_base + uint(b)];
+                        }
+                    }
+                    bidx_offset += step_p;
+                } else {
+                    if (!all_masked) {
+                        int b_first = 0;
+                        bool tile_same = true;
+                        bool tile_desc = true;
+                        const uint bish_base = (r_self * step_p) / 4u;
+                        [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                            const ivec4 bi4 = data_biv4[bidx_offset + idx];
+                            if (idx == 0u) {
+                                b_first = bi4.x;
+                            }
+                            tile_same = tile_same && (bi4 == ivec4(b_first));
+                            const int exp_b = b_first - int(4u * idx);
+                            tile_desc = tile_desc && (bi4 == ivec4(exp_b, exp_b - 1, exp_b - 2, exp_b - 3));
+                            I32V4Poolsh.I32V4sh[bish_base + idx] = bi4;
+                        }
+                        if (subgroupAll(tile_same)) {
+                            if (b_first != last_bin) {
+                                last_bin = b_first;
+                                last_bias = data_bt[bias_tbl_base + uint(last_bin)];
+                            }
+                            if (subgroupAny(last_bias != 0.0f)) {
+                                [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                                    Pf[idx] += last_bias;
+                                }
+                            }
+                        } else {
+                            const uint lo = bias_tbl_base + uint(b_first - int(step_p - 1u));
+                            const uint rem = lo & 3u;
+                            const uint base4 = lo >> 2u;
+                            const bool desc_v4_ok = tile_desc && ((rem == 0u) || ((base4 + step_p / 4u) * 4u + 3u < total_bt_elems));
+                            if (subgroupAll(desc_v4_ok)) {
+                                vec4 v_cur = data_btv4[base4];
+                                [[unroll]] for (uint k = 0; k < step_p / 4u; ++k) {
+                                    const bool need_nxt = (rem != 0u) || (k + 1u < step_p / 4u);
+                                    const vec4 v_nxt = need_nxt ? data_btv4[base4 + k + 1u] : v_cur;
+                                    const vec4 b4 = (rem == 0u) ? v_cur
+                                                  : (rem == 1u) ? vec4(v_cur.y, v_cur.z, v_cur.w, v_nxt.x)
+                                                  : (rem == 2u) ? vec4(v_cur.z, v_cur.w, v_nxt.x, v_nxt.y)
+                                                                : vec4(v_cur.w, v_nxt.x, v_nxt.y, v_nxt.z);
+                                    const uint p_hi = step_p - 4u * k;
+                                    Pf[p_hi - 1u] += b4.x;
+                                    Pf[p_hi - 2u] += b4.y;
+                                    Pf[p_hi - 3u] += b4.z;
+                                    Pf[p_hi - 4u] += b4.w;
+                                    v_cur = v_nxt;
+                                }
+                            } else {
+                                [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                                    const ivec4 bi4 = I32V4Poolsh.I32V4sh[bish_base + idx];
+                                    Pf[4u * idx + 0u] += (bi4.x == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.x)];
+                                    Pf[4u * idx + 1u] += (bi4.y == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.y)];
+                                    Pf[4u * idx + 2u] += (bi4.z == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.z)];
+                                    Pf[4u * idx + 3u] += (bi4.w == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.w)];
+                                }
+                            }
+                        }
+                    }
+                    bidx_offset += step_p / 4u;
+                }
+            }
+
+            float Mnewf = Mf;
+            if (is_last) {
+                [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                    if (p_start + idx < p.nek1) {
+                        Mnewf = max(Mnewf, Pf[idx]);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                    Mnewf = max(Mnewf, Pf[idx]);
+                }
+            }
+
+            const float eMf = exp(Mf - Mnewf);
+            Lf *= eMf;
+
+            if (is_last) {
+                [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                    Pf[idx] = (p_start + idx < p.nek1) ? exp(Pf[idx] - Mnewf) : 0.0f;
+                    Lf += Pf[idx];
+                }
+            } else {
+                [[unroll]] for (uint idx = 0; idx < step_p; ++idx) {
+                    Pf[idx] = exp(Pf[idx] - Mnewf);
+                    Lf += Pf[idx];
+                }
+            }
+
+            F32Poolsh.F32sh[emfsh_base + r_self] = eMf;
+            [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                F16V4Poolsh.F16V4sh[(psh_fp16_base + r_self * step_p) / 4u + idx] =
+                    f16vec4(float16_t(Pf[4u * idx + 0u]), float16_t(Pf[4u * idx + 1u]),
+                            float16_t(Pf[4u * idx + 2u]), float16_t(Pf[4u * idx + 3u]));
+            }
+            Mf = Mnewf;
+        }
+
+        barrier();
+
+        // Stage 5: ALL subgroups compute P*V reading fp16 P from Region B and RowMajor V from Region C.
+        // No trailing barrier needed: Stage 1 of loop+1 only writes Regions A & E (last read before Barrier #4).
+        {
+            const float eMf = F32Poolsh.F32sh[emfsh_base + sg_o_r * TN + lane];
+            const uint coord_p = psh_fp16_base + sg_o_r * TN * step_p;
+            coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> PMatV[step_p / TK];
+            [[unroll]] for (uint d0 = 0; d0 < step_p / TK; ++d0) {
+                coopMatLoad(PMatV[d0], F16Poolsh.F16sh, coord_p + d0 * TK, step_p, gl_CooperativeMatrixLayoutColumnMajor);
+            }
+
+            [[unroll]] for (uint pv_col = 0; pv_col < mato_count / acc_count; ++pv_col) {
+                coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> PVMat[acc_count];
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> VMat[acc_count];
+                [[unroll]] for (uint idx = 0; idx < acc_count; ++idx) {
+                    PVMat[idx] = coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+                }
+                [[unroll]] for (uint d0 = 0; d0 < step_p / TK; ++d0) {
+                    const uint v_coord = vsh_base + d0 * HSV * TK + (sg_o_c * mato_count + pv_col * acc_count) * TM * TK;
+                    [[unroll]] for (uint idx = 0; idx < acc_count; ++idx) {
+                        coopMatLoad(VMat[idx], F16Poolsh.F16sh, v_coord + idx * TM * TK, TK, gl_CooperativeMatrixLayoutRowMajor);
+                    }
+                    [[unroll]] for (uint idx = 0; idx < acc_count; ++idx) {
+                        PVMat[idx] = coopMatMulAdd(VMat[idx], PMatV[d0], PVMat[idx]);
+                    }
+                }
+                [[unroll]] for (uint idx = 0; idx < acc_count; ++idx) {
+                    [[unroll]] for (uint e = 0; e < CM1_ELEMS; ++e) {
+                        const uint oi = pv_col * acc_count * CM1_ELEMS + idx * CM1_ELEMS + e;
+                        Of[oi] = fma(Of[oi], eMf, PVMat[idx][e]);
+                    }
+                }
+            }
+        }
+    }
+
+    barrier();
+
+    if (sg < qk_sg) {
+        F32Poolsh.F32sh[r_self] = Mf;
+        F32Poolsh.F32sh[Wr + r_self] = Lf;
+    }
+
+    barrier();
+
+    Mf = F32Poolsh.F32sh[sg_o_r * TN + lane];
+    Lf = F32Poolsh.F32sh[Wr + sg_o_r * TN + lane];
+
+    float Lfrcp;
+    if ((p.flag & SINK_ENABLE_BIT) != 0u) {
+        const uint sink_idx = ((p.flag & SINK_PER_TOK_BIT) != 0u)
+            ? ((batch_idx * p.neq1 + q_row_clamped) * p.neq2 + head_q)
+            : head_q;
+        const float sink = data_s[sink_idx];
+        float sink_emf = exp(Mf - sink);
+        float Lf_sink = Lf * sink_emf;
+        Lf += 1.0f / sink_emf;
+        Lf = 1.0f / Lf;
+        sink_emf /= (1.0f + Lf_sink);
+        Lfrcp = (Mf < sink) ? sink_emf : Lf;
+    } else {
+        Lfrcp = (Lf == 0.0f) ? 0.0f : (1.0f / Lf);
+    }
+
+    [[unroll]] for (uint out_c = 0; out_c < Bc; ++out_c) {
+        Of[out_c] *= Lfrcp;
+    }
+
+    if (q_row_raw < p.neq1) {
+        const uint o_dim = p.neq2 * HSV;
+        const uint o_offset = (batch_idx * p.nb3 + q_row_raw * o_dim + head_q * HSV + sg_o_c * Bc) / 4u;
+        [[unroll]] for (uint o_chunk = 0; o_chunk < Bc / 4u; ++o_chunk) {
+            data_ov4[o_offset + o_chunk] = vec4(Of[4u * o_chunk + 0u], Of[4u * o_chunk + 1u],
+                                                Of[4u * o_chunk + 2u], Of[4u * o_chunk + 3u]);
+        }
+    }
+}

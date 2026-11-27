@@ -1541,7 +1541,48 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
     params.tk = tk;
     GGML_ASSERT(hsv % tm == 0);
 
-    if (use_prefill) {
+    if (use_prefill && pipeline_state.split_d) {
+        // Intel Xe2/Xe3 SIMD16 2-way Split-D Q*K + overlapped RowMajor V in SLM (HSK == HSV == 256)
+        const uint32_t p_per_iter = 32u;
+        const uint32_t o_sg_cols = 4u;
+        const uint32_t qk_sg = 8u;
+        const uint32_t sg_count = qk_sg * o_sg_cols;
+        const uint32_t wg_sz = sg_count * sg_sz;
+        const uint32_t wg_row = qk_sg * tn; // 128
+        const uint32_t sg_col = hsv / o_sg_cols; // Bc = 64
+        uint32_t gqa_fold = 1u;
+        if (!pipeline_state.multi_head_mask && qk_ratio == pv_ratio) {
+            gqa_fold = qk_sg;
+            while (gqa_fold > 1u && (qk_ratio % gqa_fold != 0u)) {
+                gqa_fold >>= 1u;
+            }
+        }
+        const uint32_t mask_row = wg_row / gqa_fold;
+        const bool mask_in_shmem = (mask_row * p_per_iter) <= 1024u;
+        const size_t size_A = std::max({ (size_t) 2u * qk_sg * tn * tk * 2u, (size_t) p_per_iter * hsk * 2u, (size_t) wg_row * p_per_iter * 4u });
+        const size_t size_B = (size_t) wg_row * p_per_iter * 2u;
+        const size_t size_C = (size_t) p_per_iter * hsv * 2u;
+        const size_t size_D = (size_t) wg_row * 4u;
+        const size_t size_E = mask_in_shmem ? ((size_t) mask_row * p_per_iter * 2u) : 0u;
+        shmem_sz = ((size_A + size_B + size_C + size_D + size_E + 16u) + 15u) & ~15u;
+
+        uint32_t pipeline_flag = 0;
+        if (pipeline_state.unaligned_seq_len) pipeline_flag |= 1u << 0;
+        if (pipeline_state.unaligned_q)       pipeline_flag |= 1u << 1;
+        if (pipeline_state.partial_row_mask)  pipeline_flag |= 1u << 2;
+        if (pipeline_state.indexed_bias)      pipeline_flag |= 1u << 4;
+
+        params.workgroup_size = { wg_sz };
+        params.subgroup_size = { sg_sz };
+        params.shmem_sz = shmem_sz;
+        params.prefill_params.pipeline_flag = pipeline_flag;
+        params.prefill_params.wg_row = wg_row;
+        params.prefill_params.gqa_fold = gqa_fold;
+        params.prefill_params.q_in_reg = hsk / o_sg_cols;
+        params.prefill_params.p_per_iter = p_per_iter;
+        params.prefill_params.sg_col = sg_col;
+        params.prefill_params.acc_count = 2u;
+    } else if (use_prefill) {
         sg_per_gw = sg_sz == 8 ? 32 : 16;
         uint32_t wg_sz = sg_per_gw * sg_sz;
         uint32_t output_div = hsk > 256 ? 8 : hsk > 160 ? 4 : hsk > 64 ? 2 : 1;
@@ -1561,17 +1602,19 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         }
 
         uint32_t mask_row = wg_row / gqa_fold;
-        uint32_t k_col = (hsk % 64 == 0 && hsk <= 512 && wg_sz <= 256) ? 8 : 4;
-        uint32_t k_loops = CEIL_DIV(hsk * p_per_iter, k_col * wg_sz);
+
+        static const int mask128_env = getenv("GGML_VK_XE_FA_MASK128") ? atoi(getenv("GGML_VK_XE_FA_MASK128")) : 1;
+        const bool allow_mask128 = ((mask128_env == 1 && pipeline_state.multi_head_mask) || mask128_env >= 2) &&
+                                   intel_gpu && sg_sz == 16 && hsk == 128u && hsv == 128u && mask_row == 128u && p_per_iter <= 32u;
 
         bool k_in_shmem = hsk <= 576u;
         bool v_in_shmem = hsk <= 128u && hsv <= 128u;
         bool emf_in_shmem = wg_row / matrix_mnk[1] != sg_per_gw;
-        bool mask_in_shmem = mask_row <= 64;
+        bool mask_in_shmem = mask_row <= (allow_mask128 ? 128u : 64u);
         size_t shmem_q_sz = q_in_shmem * wg_row * sizeof(ggml_fp16_t);
         size_t shmem_oob_staging_sz = sg_per_gw * tm * tk * sizeof(ggml_fp16_t);
-        size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_per_iter * sizeof(ggml_fp16_t)) : 0;
-        size_t shmem_k_sz = k_in_shmem ? (k_loops * k_col * wg_sz * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
+        size_t shmem_mask_sz = mask_in_shmem ? (mask_row * p_per_iter * sizeof(ggml_fp16_t) + 16u) : 0;
+        size_t shmem_k_sz = k_in_shmem ? (hsk * p_per_iter * sizeof(ggml_fp16_t)) : shmem_oob_staging_sz;
         size_t shmem_v_sz = v_in_shmem ? (hsv * p_per_iter * sizeof(ggml_fp16_t)) : 0;
         size_t shmem_p_sz = wg_row * p_per_iter * sizeof(float);
         size_t shmem_emf_sz = emf_in_shmem ? (wg_row * sizeof(float)) : 0;
@@ -1610,6 +1653,10 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
 
         if (pipeline_state.indexed_bias) {
             pipeline_flag |= 1 << 4;
+        }
+
+        if (allow_mask128) {
+            pipeline_flag |= 1 << 5;
         }
 
         params.workgroup_size = { wg_sz };
@@ -3741,11 +3788,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             auto& pipelines = it.second;
             xe_fa_params = get_xe_fa_tuning_params(device.get(), pipeline_state, true);
 
-            std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
-                                         pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
-                                         xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.prefill_params.q_in_reg, shmem_sz, xe_fa_params.prefill_params.acc_count,
-                                         xe_fa_params.prefill_params.pipeline_flag, xe_fa_params.subgroup_size[0], xe_fa_params.prefill_params.gqa_fold };
-            ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill", fa_prefill_cm1_len, fa_prefill_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
+            if (pipeline_state.split_d) {
+                std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
+                                             pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
+                                             xe_fa_params.tm, xe_fa_params.tn, (uint32_t) xe_fa_params.shmem_sz,
+                                             xe_fa_params.prefill_params.pipeline_flag, xe_fa_params.prefill_params.gqa_fold };
+                ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill_sd", fa_prefill_sd_cm1_len, fa_prefill_sd_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
+            } else {
+                std::vector<uint32_t> sc = { xe_fa_params.workgroup_size[0], xe_fa_params.prefill_params.wg_row, xe_fa_params.prefill_params.sg_col,
+                                             pipeline_state.HSK, pipeline_state.HSV, pipeline_state.qk_ratio, xe_fa_params.prefill_params.p_per_iter,
+                                             xe_fa_params.tm, xe_fa_params.tn, xe_fa_params.prefill_params.q_in_reg, shmem_sz, xe_fa_params.prefill_params.acc_count,
+                                             xe_fa_params.prefill_params.pipeline_flag, xe_fa_params.subgroup_size[0], xe_fa_params.prefill_params.gqa_fold };
+                ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill", fa_prefill_cm1_len, fa_prefill_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
+            }
         }
     }
 #endif
@@ -9717,12 +9772,19 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             if (neq1 > 8 || pv_ratio > 64) {
                 uint32_t head_stride_q = uint32_t(nbq2 / ggml_type_size(q->type));
                 uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
-                vk_xe_fa_pipeline_state prefill_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, 0, false, false, false, false, false, false, has_indexed_bias };
-                prefill_state.unaligned_seq_len = nek1 % 32 != 0;
+                static const int sd_env = getenv("GGML_VK_XE_FA_SD") ? atoi(getenv("GGML_VK_XE_FA_SD")) : 1;
+                const bool can_sd = sd_env > 0 && vk_dev->vendor_id == VK_VENDOR_ID_INTEL && vk_dev->architecture == INTEL_XE2 &&
+                                    neq0 == 256 && nev0 == 256;
+                vk_xe_fa_pipeline_state prefill_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, 0, false, false, false, false, false, false, has_indexed_bias, can_sd };
                 prefill_state.unaligned_q = head_stride_q % 8 != 0 || q_stride % 8 != 0 || batch_stride_q % 8 != 0;
                 prefill_state.partial_row_mask = neq1 > nem1;
                 prefill_state.multi_head_mask = nem2 > 1;
+                prefill_state.unaligned_seq_len = nek1 % 32 != 0;
                 xe_fa_params = get_xe_fa_tuning_params(vk_dev, prefill_state, true);
+                if (can_sd) {
+                    prefill_state.unaligned_seq_len = nek1 % xe_fa_params.prefill_params.p_per_iter != 0;
+                    xe_fa_params = get_xe_fa_tuning_params(vk_dev, prefill_state, true);
+                }
                 if (xe_fa_params.shmem_sz <= vk_dev->properties.limits.maxComputeSharedMemorySize) {
                     auto& xe_fa_pipelines = ctx->device->pipeline_xe_fa_prefill;
                     auto it = xe_fa_pipelines.find(prefill_state);
