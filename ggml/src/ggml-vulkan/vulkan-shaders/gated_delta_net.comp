@@ -58,7 +58,7 @@ layout(binding = 1) readonly  buffer KBuf     { FLOAT_TYPE data_k[];     };
 layout(binding = 2) readonly  buffer VBuf     { FLOAT_TYPE data_v[];     };
 layout(binding = 3) readonly  buffer GBuf     { FLOAT_TYPE data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { FLOAT_TYPE data_beta[];  };
-layout(binding = 5) readonly  buffer StateBuf { FLOAT_TYPE data_state[]; };
+layout(binding = 5)           buffer StateBuf { FLOAT_TYPE data_state[]; };
 layout(binding = 6)           buffer DstBuf   { FLOAT_TYPE data_dst[];   };
 
 // replay: pending tokens to run before the new ones (see ggml_gated_delta_net_ext)
@@ -182,8 +182,14 @@ void main() {
         }
 
         if (keep != 0) {
-            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            if (s_off == 0xFFFFFFFFu) {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_state[state_in_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
+            } else {
+                [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                    data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+                }
             }
         }
     }
@@ -258,8 +264,14 @@ void main() {
 
     // replay with keep: the state output is the state after the replay
     if (K == 1u && !(REPLAY != 0 && keep != 0)) {
-        [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
-            data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+        if (s_off == 0xFFFFFFFFu) {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_state[state_in_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
+        } else {
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                data_dst[s_off + state_out_base + col * S_V + row_index(r, lane)] = s_shard[r];
+            }
         }
     }
 }

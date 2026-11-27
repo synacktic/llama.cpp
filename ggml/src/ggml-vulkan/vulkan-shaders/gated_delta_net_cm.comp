@@ -168,6 +168,12 @@ float StoreState(const in uint32_t r, const in uint32_t c, const in float elem,
     return elem;
 }
 
+float StoreStateInPlace(const in uint32_t r, const in uint32_t c, const in float elem,
+                        const in uint32_t base) {
+    data_state[base + c * D + r] = elem;
+    return elem;
+}
+
 float LoadV(const in uint32_t r, const in uint32_t c, const in float elem,
             const in uint32_t v_base, const in uint32_t sv2, const in uint32_t valid) {
     return r < valid ? data_v[v_base + r * sv2 + c] : 0.0;
@@ -477,9 +483,17 @@ void main() {
         // no end-of-chunk barrier: covered by the chunk-top barrier
     }
 
-    [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
-        const uint ti = sg + j * NSUB;
-        coopMatPerElementEXT(state[j], state[j], StoreState,
-                            p.s_off + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
+    if (p.s_off == 0xFFFFFFFFu) {
+        [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
+            const uint ti = sg + j * NSUB;
+            coopMatPerElementEXT(state[j], state[j], StoreStateInPlace,
+                                state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
+        }
+    } else {
+        [[unroll]] for (uint j = 0; j < PER_WARP; j++) {
+            const uint ti = sg + j * NSUB;
+            coopMatPerElementEXT(state[j], state[j], StoreState,
+                                p.s_off + state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti));
+        }
     }
 }

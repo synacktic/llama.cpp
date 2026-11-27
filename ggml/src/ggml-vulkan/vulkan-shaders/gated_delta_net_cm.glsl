@@ -23,7 +23,7 @@ layout(binding = 1) readonly  buffer KBuf     { float data_k[];     };
 layout(binding = 2) readonly  buffer VBuf     { float data_v[];     };
 layout(binding = 3) readonly  buffer GBuf     { float data_g[];     };
 layout(binding = 4) readonly  buffer BetaBuf  { float data_beta[];  };
-layout(binding = 5) readonly  buffer StateBuf { float data_state[]; };
+layout(binding = 5)           buffer StateBuf { float data_state[]; };
 layout(binding = 6)           buffer DstBuf   { float data_dst[];   };
 
 #ifdef GDN_REPLAY

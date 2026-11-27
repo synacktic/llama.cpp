@@ -12108,8 +12108,9 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
 
     // K (snapshot slot count) is an op param; state holds s0 only [S_v, S_v, H, n_seqs].
     const uint32_t K = (uint32_t)ggml_get_op_params_i32(dst, 0);
+    const bool in_place = K == 1u && ggml_get_op_params_i32(dst, 4) != 0;
 
-    const uint32_t s_off = S_v * H * n_tokens * n_seqs;
+    const uint32_t s_off = in_place ? 0xFFFFFFFFu : (S_v * H * n_tokens * n_seqs);
 
     const ggml_tensor * src_g = dst->src[3];
     const bool replay = dst->src[6] != nullptr;
@@ -14346,6 +14347,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     break;
                 }
             }
+            if (cur_node->op == GGML_OP_GATED_DELTA_NET && ggml_get_op_params_i32(cur_node, 4) != 0) {
+                if (overlaps_unsynced(cur_node->src[5], ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node->src[5], ctx->unsynced_nodes_written)) {
+                    need_sync = true;
+                    break;
+                }
+            }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {
                     continue;
@@ -14377,6 +14384,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             // Multiple outputs could be written, e.g. in topk_moe. Add them all to the list.
             if (ctx->fused_ops_write_mask & (1 << i)) {
                 ctx->unsynced_nodes_written.push_back(cur_node);
+            }
+            if (cur_node->op == GGML_OP_GATED_DELTA_NET && ggml_get_op_params_i32(cur_node, 4) != 0) {
+                ctx->unsynced_nodes_written.push_back(cur_node->src[5]);
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {

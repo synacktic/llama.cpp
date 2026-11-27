@@ -326,5 +326,9 @@ void main() {
         PRODUCT(state, xh, xl, kh, kl);
     }
 
-    coopMatStore(state, data_dst, p.s_off + state_base, D, ROW);
+    if (p.s_off == 0xFFFFFFFFu) {
+        coopMatStore(state, data_state, state_base, D, ROW);
+    } else {
+        coopMatStore(state, data_dst, p.s_off + state_base, D, ROW);
+    }
 }

@@ -3,6 +3,8 @@
 #include "llama-impl.h"
 #include "llama-memory-recurrent.h"
 
+#include <cstring>
+
 llm_build_delta_net_base::llm_build_delta_net_base(const llm_graph_params & params) : llm_graph_context(params) {}
 
 std::pair<ggml_tensor *, ggml_tensor *> llm_build_delta_net_base::build_delta_net(
@@ -265,6 +267,25 @@ ggml_tensor * llm_build_delta_net_base::build_conv_state_replay(
     return conv_input;
 }
 
+static bool gdn_supports_inplace(const ggml_tensor * ssm_states_all) {
+    if (!ssm_states_all || !ssm_states_all->buffer) {
+        return false;
+    }
+    const char * name = ggml_backend_buffer_name(ssm_states_all->buffer);
+    return name && (std::strncmp(name, "Vulkan", 6) == 0 || std::strncmp(name, "CPU", 3) == 0);
+}
+
+static bool gdn_state_is_inplace_alias(const ggml_tensor * s, const ggml_tensor * ssm_states_all, int64_t n_seqs, uint32_t kv_head) {
+    if (!ssm_states_all || ssm_states_all->ne[1] != 1 || n_seqs != 1 || kv_head != 0 || !gdn_supports_inplace(ssm_states_all)) {
+        return false;
+    }
+    const ggml_tensor * base = s;
+    while (base && base->view_src) {
+        base = base->view_src;
+    }
+    return base == ssm_states_all;
+}
+
 ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
         llm_graph_input_rs * inp,
         ggml_tensor *        ssm_states_all,
@@ -345,10 +366,16 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn_replay(
     cb(output, "attn_output", il);
 
     // keep: the state after the replay, else the final state
-    ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
-            ggml_row_size(result->type, hparams.n_embd_s()),
-            ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
-    ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+    if (gdn_state_is_inplace_alias(s, ssm_states_all, n_seqs, kv_head)) {
+        result->op_params[4] = 1;
+        // expand result before store_inputs() so GDN reads pk/pv/pgb before they are overwritten
+        ggml_build_forward_expand(gf, result);
+    } else {
+        ggml_tensor * new_state = ggml_view_2d(ctx0, result, hparams.n_embd_s(), n_seqs,
+                ggml_row_size(result->type, hparams.n_embd_s()),
+                ggml_row_size(result->type, S_v*H_v*n_seq_tokens*n_seqs));
+        ggml_build_forward_expand(gf, ggml_cpy(ctx0, new_state, state_dst));
+    }
 
     if (keep) {
         store_inputs();
@@ -384,10 +411,15 @@ ggml_tensor * llm_build_delta_net_base::build_recurrent_attn(
     cb(output, "attn_output", il);
     cb(new_state, "new_state", il);
 
-    ggml_build_forward_expand(gf,
-            ggml_cpy(ctx0, new_state,
-                ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
-                    kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+    if (gdn_state_is_inplace_alias(s, ssm_states_all, n_seqs, kv_head)) {
+        output->view_src->op_params[4] = 1;
+        ggml_build_forward_expand(gf, output->view_src);
+    } else {
+        ggml_build_forward_expand(gf,
+                ggml_cpy(ctx0, new_state,
+                    ggml_view_2d(ctx0, ssm_states_all, hparams.n_embd_s(), n_seqs, ssm_states_all->nb[1],
+                        kv_head * hparams.n_embd_s() * ggml_element_size(ssm_states_all))));
+    }
 
     return output;
 }

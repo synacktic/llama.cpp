@@ -510,12 +510,22 @@ void main() {
         }
     }
 
-    // Store final state [D x V] back to dst (col-major, ld = D)
-    [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
-        const uint ti = sg + j * NSUB;
-        const uint s_out = p.s_off + state_base + (v0 + TILE_C(ti) + lane) * D + TILE_R(ti);
-        [[unroll]] for (uint r = 0; r < TM; ++r) {
-            data_dst[s_out + r] = state[j][r];
+    // Store final state [D x V] back to dst (or in-place to state) (col-major, ld = D)
+    if (p.s_off == 0xFFFFFFFFu) {
+        [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+            const uint ti = sg + j * NSUB;
+            const uint s_out = state_base + (v0 + TILE_C(ti) + lane) * D + TILE_R(ti);
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                data_state[s_out + r] = state[j][r];
+            }
+        }
+    } else {
+        [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+            const uint ti = sg + j * NSUB;
+            const uint s_out = p.s_off + state_base + (v0 + TILE_C(ti) + lane) * D + TILE_R(ti);
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                data_dst[s_out + r] = state[j][r];
+            }
         }
     }
 }
