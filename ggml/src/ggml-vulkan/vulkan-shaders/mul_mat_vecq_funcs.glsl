@@ -1,16 +1,30 @@
+#ifndef MMVQ_FUNCS_SECOND_PASS
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 #include "types.glsl"
+#endif
+
+#ifndef MMVQ_DOT_FN
+#define MMVQ_DOT_FN mmvq_dot_product
+#define MMVQ_DATA_A data_a
+#define MMVQ_DATA_A_PACKED16 data_a_packed16
+#define MMVQ_DATA_A_PACKED32 data_a_packed32
+#define MMVQ_DATA_A_U32 data_a_u32
+#define MMVQ_GET_DM get_dm
+#define MMVQ_REPACK repack
+#define MMVQ_LOAD_Q3K load_q3k_u32x4
+#define MMVQ_LOAD_Q6K load_q6k_u32x4
+#endif
 
 #if defined(DATA_A_Q2_0)
-FLOAT_TYPE get_dm(uint ib) {
-    return FLOAT_TYPE(data_a[ib / 2].d);
+FLOAT_TYPE MMVQ_GET_DM(uint ib) {
+    return FLOAT_TYPE(MMVQ_DATA_A[ib / 2].d);
 }
 #elif defined(DATA_A_Q4_0) || defined(DATA_A_Q5_0) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
-FLOAT_TYPE get_dm(uint ib) {
-    return FLOAT_TYPE(data_a[ib].d);
+FLOAT_TYPE MMVQ_GET_DM(uint ib) {
+    return FLOAT_TYPE(MMVQ_DATA_A[ib].d);
 }
 #endif
 
@@ -127,14 +141,16 @@ FLOAT_TYPE mul_q8_1(const int32_t q_sum, const vec2 dma, const vec2 dsb, const i
 
 #if defined(DATA_A_Q8_0)
 // 2-byte loads for Q8_0 blocks (34 bytes)
-int32_t repack(uint ib, uint iqs) {
-    return pack32(i16vec2(data_a_packed16[ib].qs[iqs * 2    ],
-                          data_a_packed16[ib].qs[iqs * 2 + 1]));
+int32_t MMVQ_REPACK(uint ib, uint iqs) {
+    return pack32(i16vec2(MMVQ_DATA_A_PACKED16[ib].qs[iqs * 2    ],
+                          MMVQ_DATA_A_PACKED16[ib].qs[iqs * 2 + 1]));
 }
 
+#ifndef MMVQ_FUNCS_SECOND_PASS
 FLOAT_TYPE mul_q8_1(const int32_t q_sum, const float da, const vec2 dsb, const int32_t sum_divisor) {
     return FLOAT_TYPE(float(q_sum) * da * dsb.x);
 }
+#endif
 #endif
 
 #if defined(DATA_A_MXFP4)
@@ -170,25 +186,25 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 2);
 }
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
+FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
     int32_t q_sum = 0;
 #if QUANT_R == 2
-    const i32vec2 data_a_qs = repack(ib_a, iqs);
+    const i32vec2 data_a_qs = MMVQ_REPACK(ib_a, iqs);
     q_sum += dotPacked4x8EXT(data_a_qs.x,
                              cache_b_qs[0]);
     q_sum += dotPacked4x8EXT(data_a_qs.y,
                              cache_b_qs[1]);
 #else
-    int32_t data_a_qs = repack(ib_a, iqs * 2);
+    int32_t data_a_qs = MMVQ_REPACK(ib_a, iqs * 2);
     q_sum += dotPacked4x8EXT(data_a_qs,
                              cache_b_qs[0]);
-    data_a_qs = repack(ib_a, iqs * 2 + 1);
+    data_a_qs = MMVQ_REPACK(ib_a, iqs * 2 + 1);
     q_sum += dotPacked4x8EXT(data_a_qs,
                              cache_b_qs[1]);
 #endif
 
     // 2 quants per call => divide sums by 8/2 = 4
-    return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 4);
+    return mul_q8_1(q_sum, MMVQ_GET_DM(ib_a), cache_b_ds, 4);
 }
 #endif
 
@@ -241,13 +257,13 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 
 #if defined(DATA_A_Q3_K)
 // 32-bit aligned loads for Q3_K blocks (110 bytes, 2-byte aligned).
-uvec4 load_q3k_u32x4(uint w, bool unaligned) {
-    const uint v0 = data_a_u32[w + 0u];
-    const uint v1 = data_a_u32[w + 1u];
-    const uint v2 = data_a_u32[w + 2u];
-    const uint v3 = data_a_u32[w + 3u];
+uvec4 MMVQ_LOAD_Q3K(uint w, bool unaligned) {
+    const uint v0 = MMVQ_DATA_A_U32[w + 0u];
+    const uint v1 = MMVQ_DATA_A_U32[w + 1u];
+    const uint v2 = MMVQ_DATA_A_U32[w + 2u];
+    const uint v3 = MMVQ_DATA_A_U32[w + 3u];
     if (unaligned) {
-        const uint v4 = data_a_u32[w + 4u];
+        const uint v4 = MMVQ_DATA_A_U32[w + 4u];
         return uvec4((v0 >> 16u) | (v1 << 16u),
                      (v1 >> 16u) | (v2 << 16u),
                      (v2 >> 16u) | (v3 << 16u),
@@ -256,7 +272,7 @@ uvec4 load_q3k_u32x4(uint w, bool unaligned) {
     return uvec4(v0, v1, v2, v3);
 }
 
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
+FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
     // 4 lanes per 256-element Q3_K superblock (64 elements/lane):
     // each lane loads its qs[0..3], hmask[0..3], and scales+d ONCE and computes all 4 shifts (s=0..3).
     const uint ib_k = ib_a >> 3u;
@@ -265,16 +281,16 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
     const uint half128 = lane_in_blk >> 1u;
     const uint half16  = lane_in_blk & 1u;
 
-    const uvec4 qs    = load_q3k_u32x4(w_base + 8u + (half128 << 3u) + (half16 << 2u), unaligned);
-    const uvec4 hmask = load_q3k_u32x4(w_base + (half16 << 2u), unaligned);
+    const uvec4 qs    = MMVQ_LOAD_Q3K(w_base + 8u + (half128 << 3u) + (half16 << 2u), unaligned);
+    const uvec4 hmask = MMVQ_LOAD_Q3K(w_base + (half16 << 2u), unaligned);
 
-    const uint sw0 = data_a_u32[w_base + 24u];
-    const uint sw1 = data_a_u32[w_base + 25u];
-    const uint sw2 = data_a_u32[w_base + 26u];
+    const uint sw0 = MMVQ_DATA_A_U32[w_base + 24u];
+    const uint sw1 = MMVQ_DATA_A_U32[w_base + 25u];
+    const uint sw2 = MMVQ_DATA_A_U32[w_base + 26u];
     uint sc0, sc1, sc2;
     float d_val;
     if (unaligned) {
-        const uint sw3 = data_a_u32[w_base + 27u];
+        const uint sw3 = MMVQ_DATA_A_U32[w_base + 27u];
         sc0 = (sw0 >> 16u) | (sw1 << 16u);
         sc1 = (sw1 >> 16u) | (sw2 << 16u);
         sc2 = (sw2 >> 16u) | (sw3 << 16u);
@@ -283,7 +299,7 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
         sc0 = sw0;
         sc1 = sw1;
         sc2 = sw2;
-        d_val = float(data_a[ib_k].d);
+        d_val = float(MMVQ_DATA_A[ib_k].d);
     }
 
     float acc = 0.0f;
@@ -318,28 +334,28 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
 
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
 // 8 lanes per 256-element superblock (32 elements/lane): loads qs (and qh) ONCE and serves both nibbles (s=0,1).
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
+FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
     const uint ib_k    = ib_a >> 3u;
     const uint chunk64 = lane_in_blk >> 1u;
     const uint half16  = lane_in_blk & 1u;
     const uint qs_idx  = (chunk64 << 3u) + (half16 << 2u);
 
-    const uint32_t qs0 = data_a_packed32[ib_k].qs[qs_idx + 0u];
-    const uint32_t qs1 = data_a_packed32[ib_k].qs[qs_idx + 1u];
-    const uint32_t qs2 = data_a_packed32[ib_k].qs[qs_idx + 2u];
-    const uint32_t qs3 = data_a_packed32[ib_k].qs[qs_idx + 3u];
+    const uint32_t qs0 = MMVQ_DATA_A_PACKED32[ib_k].qs[qs_idx + 0u];
+    const uint32_t qs1 = MMVQ_DATA_A_PACKED32[ib_k].qs[qs_idx + 1u];
+    const uint32_t qs2 = MMVQ_DATA_A_PACKED32[ib_k].qs[qs_idx + 2u];
+    const uint32_t qs3 = MMVQ_DATA_A_PACKED32[ib_k].qs[qs_idx + 3u];
 #if defined(DATA_A_Q5_K)
     const uint qh_idx = half16 << 2u;
-    const uint32_t qh0 = data_a_packed32[ib_k].qh[qh_idx + 0u];
-    const uint32_t qh1 = data_a_packed32[ib_k].qh[qh_idx + 1u];
-    const uint32_t qh2 = data_a_packed32[ib_k].qh[qh_idx + 2u];
-    const uint32_t qh3 = data_a_packed32[ib_k].qh[qh_idx + 3u];
+    const uint32_t qh0 = MMVQ_DATA_A_PACKED32[ib_k].qh[qh_idx + 0u];
+    const uint32_t qh1 = MMVQ_DATA_A_PACKED32[ib_k].qh[qh_idx + 1u];
+    const uint32_t qh2 = MMVQ_DATA_A_PACKED32[ib_k].qh[qh_idx + 2u];
+    const uint32_t qh3 = MMVQ_DATA_A_PACKED32[ib_k].qh[qh_idx + 3u];
 #endif
 
-    const vec2 dm = vec2(data_a_packed32[ib_k].dm);
-    const uvec3 scales = uvec3(data_a_packed32[ib_k].scales[0],
-                               data_a_packed32[ib_k].scales[1],
-                               data_a_packed32[ib_k].scales[2]);
+    const vec2 dm = vec2(MMVQ_DATA_A_PACKED32[ib_k].dm);
+    const uvec3 scales = uvec3(MMVQ_DATA_A_PACKED32[ib_k].scales[0],
+                               MMVQ_DATA_A_PACKED32[ib_k].scales[1],
+                               MMVQ_DATA_A_PACKED32[ib_k].scales[2]);
 
     float acc = 0.0f;
     [[unroll]] for (uint s = 0u; s < 2u; ++s) {
@@ -381,13 +397,13 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
 
 #if defined(DATA_A_Q6_K)
 // 32-bit aligned loads for Q6_K blocks (210 bytes, 2-byte aligned).
-uvec4 load_q6k_u32x4(uint w, bool unaligned) {
-    const uint v0 = data_a_u32[w + 0u];
-    const uint v1 = data_a_u32[w + 1u];
-    const uint v2 = data_a_u32[w + 2u];
-    const uint v3 = data_a_u32[w + 3u];
+uvec4 MMVQ_LOAD_Q6K(uint w, bool unaligned) {
+    const uint v0 = MMVQ_DATA_A_U32[w + 0u];
+    const uint v1 = MMVQ_DATA_A_U32[w + 1u];
+    const uint v2 = MMVQ_DATA_A_U32[w + 2u];
+    const uint v3 = MMVQ_DATA_A_U32[w + 3u];
     if (unaligned) {
-        const uint v4 = data_a_u32[w + 4u];
+        const uint v4 = MMVQ_DATA_A_U32[w + 4u];
         return uvec4((v0 >> 16u) | (v1 << 16u),
                      (v1 >> 16u) | (v2 << 16u),
                      (v2 >> 16u) | (v3 << 16u),
@@ -397,7 +413,7 @@ uvec4 load_q6k_u32x4(uint w, bool unaligned) {
 }
 
 // 8 lanes per 256-element superblock (32 elements/lane): loads ql, qh, and d ONCE for both nibbles (s=0,1).
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
+FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
     const uint ib_k = ib_a >> 3u;
     const bool unaligned = (ib_k & 1u) != 0u;
     const uint w_base = (ib_k >> 1u) * 105u + (unaligned ? 52u : 0u);
@@ -405,9 +421,9 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
     const uint sub4    = lane_in_blk & 3u;
     const uint half16  = sub4 & 1u;
 
-    const uvec4 ql = load_q6k_u32x4(w_base + (half128 << 4u) + (sub4 << 2u), unaligned);
-    const uvec4 qh = load_q6k_u32x4(w_base + 32u + (half128 << 3u) + (half16 << 2u), unaligned);
-    const float d_val = unaligned ? unpackHalf2x16(data_a_u32[w_base + 52u]).y : float(data_a[ib_k].d);
+    const uvec4 ql = MMVQ_LOAD_Q6K(w_base + (half128 << 4u) + (sub4 << 2u), unaligned);
+    const uvec4 qh = MMVQ_LOAD_Q6K(w_base + 32u + (half128 << 3u) + (half16 << 2u), unaligned);
+    const float d_val = unaligned ? unpackHalf2x16(MMVQ_DATA_A_U32[w_base + 52u]).y : float(MMVQ_DATA_A[ib_k].d);
 
     float acc = 0.0f;
     [[unroll]] for (uint s = 0u; s < 2u; ++s) {
@@ -427,7 +443,7 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
 
         const uint is = (half128 << 3u) + (s << 2u) + sub4;
         const uint bo = (unaligned ? 194u : 192u) + is;
-        const int sc = bitfieldExtract(int(data_a_u32[w_base + (bo >> 2u)]), int((bo & 3u) << 3u), 8);
+        const int sc = bitfieldExtract(int(MMVQ_DATA_A_U32[w_base + (bo >> 2u)]), int((bo & 3u) << 3u), 8);
         acc += float(sc) * cache_b_ds_k32[s].x * float(q_sum);
     }
 

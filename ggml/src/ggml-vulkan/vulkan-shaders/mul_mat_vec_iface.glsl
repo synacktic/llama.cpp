@@ -32,8 +32,22 @@ layout (binding = 1) readonly buffer BV4 {B_TYPEV4 data_b_v4[];};
 
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 
+#ifdef FUSE_SWIGLU
+layout (binding = 3) readonly buffer A2 {A_TYPE data_a2[];};
+#if defined(A_TYPE_PACKED16)
+layout (binding = 3) readonly buffer A2_PACKED16 {A_TYPE_PACKED16 data_a2_packed16[];};
+#endif
+#if defined(A_TYPE_PACKED32)
+layout (binding = 3) readonly buffer A2_PACKED32 {A_TYPE_PACKED32 data_a2_packed32[];};
+#endif
+#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
+layout (binding = 3) readonly buffer A2_U32 {uint data_a2_u32[];};
+#endif
+layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
+#else
 layout (binding = 3) readonly buffer Fuse0 {D_TYPE data_fuse0[];};
 layout (binding = 4) readonly buffer Fuse1 {D_TYPE data_fuse1[];};
+#endif
 
 #ifdef MUL_MAT_ID
 layout (binding = 5) readonly buffer IDS {int data_ids[];};

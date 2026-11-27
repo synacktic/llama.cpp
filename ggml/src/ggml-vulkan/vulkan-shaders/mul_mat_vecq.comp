@@ -46,7 +46,35 @@ vec2 cache_b_ds;
 
 #include "mul_mat_vecq_funcs.glsl"
 
+#ifdef FUSE_SWIGLU
+#undef MMVQ_DOT_FN
+#undef MMVQ_DATA_A
+#undef MMVQ_DATA_A_PACKED16
+#undef MMVQ_DATA_A_PACKED32
+#undef MMVQ_DATA_A_U32
+#undef MMVQ_GET_DM
+#undef MMVQ_REPACK
+#undef MMVQ_LOAD_Q3K
+#undef MMVQ_LOAD_Q6K
+#define MMVQ_FUNCS_SECOND_PASS
+#define MMVQ_DOT_FN mmvq_dot_product_up
+#define MMVQ_DATA_A data_a2
+#define MMVQ_DATA_A_PACKED16 data_a2_packed16
+#define MMVQ_DATA_A_PACKED32 data_a2_packed32
+#define MMVQ_DATA_A_U32 data_a2_u32
+#define MMVQ_GET_DM get_dm_up
+#define MMVQ_REPACK repack_up
+#define MMVQ_LOAD_Q3K load_q3k_u32x4_up
+#define MMVQ_LOAD_Q6K load_q6k_u32x4_up
+#include "mul_mat_vecq_funcs.glsl"
+#undef MMVQ_FUNCS_SECOND_PASS
+#endif
+
+#ifdef FUSE_SWIGLU
+void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp_up[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
+#else
 void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const uint num_rows, const uint col, const uint b_qs_idx) {
+#endif
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #if defined(DATA_A_Q3_K)
         const uint lane_in_blk = (col >> 6u) & 3u;
@@ -79,6 +107,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             ibi += p.ncols;
 
             temp[j][n] += mmvq_dot_product(a_block_idx, lane_in_blk);
+#ifdef FUSE_SWIGLU
+            temp_up[j][n] += mmvq_dot_product_up(a_block_idx, lane_in_blk);
+#endif
         }
 #elif defined(MMVQ_K32)
         const uint lane_in_blk = (col >> 5u) & 7u;
@@ -128,6 +159,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             ibi += p.ncols;
 
             temp[j][n] += mmvq_dot_product(a_block_idx, lane_in_blk);
+#ifdef FUSE_SWIGLU
+            temp_up[j][n] += mmvq_dot_product_up(a_block_idx, lane_in_blk);
+#endif
         }
 #else
         // Preload data_b block
@@ -175,6 +209,9 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             ibi += p.ncols;
 
             temp[j][n] += mmvq_dot_product(a_block_idx, b_qs_idx);
+#ifdef FUSE_SWIGLU
+            temp_up[j][n] += mmvq_dot_product_up(a_block_idx, b_qs_idx);
+#endif
         }
 #endif
     }
@@ -188,10 +225,16 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     b_offset /= QUANT_K_Q8_1;
 
     FLOAT_TYPE temp[NUM_COLS][NUM_ROWS];
+#ifdef FUSE_SWIGLU
+    FLOAT_TYPE temp_up[NUM_COLS][NUM_ROWS];
+#endif
 
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             temp[j][n] = FLOAT_TYPE(0.0f);
+#ifdef FUSE_SWIGLU
+            temp_up[j][n] = FLOAT_TYPE(0.0f);
+#endif
         }
     }
 
@@ -207,6 +250,34 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
     const uint b_qs_idx = 0u;
 #endif
     uint col = tid * K_PER_ITER;
+#ifdef FUSE_SWIGLU
+#if defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))
+    for (uint i = 0; i < num_iters; ++i) {
+        iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+    }
+#else
+    while (num_iters >= 4) {
+        [[unroll]] for (uint k = 0; k < 4; ++k) {
+            iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
+            col += col_stride;
+        }
+        num_iters -= 4;
+    }
+    if (num_iters >= 2) {
+        iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+        iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
+        col += col_stride;
+        num_iters -= 2;
+    }
+    if (num_iters > 0) {
+        iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
+    }
+#endif
+
+    reduce_result(temp, temp_up, d_offset, first_row, num_rows, tid);
+#else
 #if defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))
     // Keep K-quant shaders compact (each iter already processes 32-64 elements/lane; avoids >128 GRFs and I-cache bloat)
     for (uint i = 0; i < num_iters; ++i) {
@@ -239,6 +310,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #endif
 
     reduce_result(temp, d_offset, first_row, num_rows, tid);
+#endif
 }
 
 void main() {
