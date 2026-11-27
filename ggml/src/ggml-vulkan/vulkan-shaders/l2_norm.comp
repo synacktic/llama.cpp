@@ -4,6 +4,79 @@
 #include "types.glsl"
 
 #extension GL_EXT_control_flow_attributes : enable
+
+#ifdef SUBGROUP_PER_ROW
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#define BLOCK_SIZE 64
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer A4 { vec4 data_a4[]; };
+layout(binding = 1) writeonly buffer D4 { vec4 data_d4[]; };
+
+void main() {
+    const uint wg_idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    const uint row = wg_idx * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.ne01 * p.ne02 * p.ne03) { return; }
+
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg_sz = gl_SubgroupSize;
+    const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
+    const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+
+    if (p.ne00 <= sg_sz) {
+        const float xi = (lane < p.ne00) ? float(data_a[a_base + lane * p.nb00]) : 0.0f;
+        const float ss = subgroupAdd(xi * xi);
+        const float scale = 1.0f / max(sqrt(ss), p.param1);
+        if (lane < p.ne00) {
+            data_d[d_base + lane * p.nb10] = D_TYPE(scale * xi);
+        }
+        return;
+    }
+
+    if (p.nb00 == 1u && p.nb10 == 1u && (p.ne00 & 3u) == 0u && ((a_base | d_base) & 3u) == 0u) {
+        const uint n4 = p.ne00 >> 2u;
+        const uint a4 = a_base >> 2u;
+        const uint d4 = d_base >> 2u;
+        if (n4 <= 2u * sg_sz) {
+            const vec4 v0 = (lane < n4) ? data_a4[a4 + lane] : vec4(0.0f);
+            const vec4 v1 = (lane + sg_sz < n4) ? data_a4[a4 + lane + sg_sz] : vec4(0.0f);
+            const float ss = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+            const float scale = 1.0f / max(sqrt(ss), p.param1);
+            if (lane < n4) {
+                data_d4[d4 + lane] = v0 * scale;
+            }
+            if (lane + sg_sz < n4) {
+                data_d4[d4 + lane + sg_sz] = v1 * scale;
+            }
+        } else {
+            float ss = 0.0f;
+            for (uint i = lane; i < n4; i += sg_sz) {
+                const vec4 v = data_a4[a4 + i];
+                ss += dot(v, v);
+            }
+            ss = subgroupAdd(ss);
+            const float scale = 1.0f / max(sqrt(ss), p.param1);
+            for (uint i = lane; i < n4; i += sg_sz) {
+                data_d4[d4 + i] = data_a4[a4 + i] * scale;
+            }
+        }
+        return;
+    }
+
+    float ss = 0.0f;
+    for (uint i0 = lane; i0 < p.ne00; i0 += sg_sz) {
+        const float xi = float(data_a[a_base + i0 * p.nb00]);
+        ss += xi * xi;
+    }
+    ss = subgroupAdd(ss);
+    const float scale = 1.0f / max(sqrt(ss), p.param1);
+    for (uint i0 = lane; i0 < p.ne00; i0 += sg_sz) {
+        data_d[d_base + i0 * p.nb10] = D_TYPE(scale * float(data_a[a_base + i0 * p.nb00]));
+    }
+}
+#else
 #define BLOCK_SIZE 512
 
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
@@ -41,3 +114,4 @@ void main() {
         data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
     }
 }
+#endif

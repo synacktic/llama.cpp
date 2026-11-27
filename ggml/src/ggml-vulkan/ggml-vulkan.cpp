@@ -3891,6 +3891,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_rms_norm_back_f32, "rms_norm_back_f32", rms_norm_back_f32_len, rms_norm_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_l2_norm_f32, "l2_norm_f32", l2_norm_f32_len, l2_norm_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true);
+    if (device->subgroup_arithmetic && device->subgroup_size_control && device->subgroup_require_full_support && device->subgroup_min_size <= 32) {
+        const uint32_t l2_sg = (device->subgroup_min_size <= 16) ? 16u : 32u;
+        device->l2_norm_sg_rows_per_wg = 64u / l2_sg;
+        ggml_vk_create_pipeline2(device, device->pipeline_l2_norm_sg_f32, "l2_norm_sg_f32", l2_norm_sg_f32_len, l2_norm_sg_f32_data, "main", 2, sizeof(vk_op_unary_push_constants), {1, 1, 1}, {}, 1, true, true, l2_sg);
+    }
 
     ggml_vk_create_pipeline(device, device->pipeline_cpy_32, "cpy_32", cpy_32_len, cpy_32_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_cpy_f32_f16, "cpy_f32_f16", cpy_f32_f16_len, cpy_f32_f16_data, "main", 2, sizeof(vk_op_unary_push_constants), {512, 1, 1}, {}, 1);
@@ -10669,6 +10674,9 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
         return nullptr;
     case GGML_OP_L2_NORM:
         if (src0->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32) {
+            if (ctx->device->pipeline_l2_norm_sg_f32 && src0->ne[0] <= 512) {
+                return ctx->device->pipeline_l2_norm_sg_f32;
+            }
             return ctx->device->pipeline_l2_norm_f32;
         }
         return nullptr;
@@ -11140,9 +11148,22 @@ static void ggml_vk_op_f32(ggml_backend_vk_context * ctx, vk_context& subctx, co
     uint32_t split_k = 1;
 
     switch (op) {
+    case GGML_OP_L2_NORM:
+        {
+            const uint32_t nr_rows = ggml_nrows(src0);
+            const uint32_t nr = (pipeline == ctx->device->pipeline_l2_norm_sg_f32)
+                ? CEIL_DIV(nr_rows, ctx->device->l2_norm_sg_rows_per_wg)
+                : nr_rows;
+            if (nr > 262144) {
+                elements = { 512, 512, CEIL_DIV(nr, 262144) };
+            } else if (nr > 512) {
+                elements = { 512, CEIL_DIV(nr, 512), 1 };
+            } else {
+                elements = { nr, 1, 1 };
+            }
+        } break;
     case GGML_OP_NORM:
     case GGML_OP_RMS_NORM_BACK:
-    case GGML_OP_L2_NORM:
     case GGML_OP_SOFT_MAX:
     case GGML_OP_SOFT_MAX_BACK:
     case GGML_OP_SUM_ROWS:
