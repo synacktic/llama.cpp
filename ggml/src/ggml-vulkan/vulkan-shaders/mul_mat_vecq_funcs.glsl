@@ -241,223 +241,197 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 
 #if defined(DATA_A_Q3_K)
 // 32-bit aligned loads for Q3_K blocks (110 bytes, 2-byte aligned).
-// hmask (bytes 0..31) and qs (bytes 32..95) leave >= 14 bytes before block end,
-// so reading 5 u32 words (20 bytes) is always in bounds of the block.
-uvec4 load_q3k_u32x4(uint byte_off) {
-    const uint w = byte_off >> 2u;
+uvec4 load_q3k_u32x4(uint w, bool unaligned) {
     const uint v0 = data_a_u32[w + 0u];
     const uint v1 = data_a_u32[w + 1u];
     const uint v2 = data_a_u32[w + 2u];
     const uint v3 = data_a_u32[w + 3u];
-    const uint v4 = data_a_u32[w + 4u];
-    return ((byte_off & 2u) != 0u)
-        ? uvec4((v0 >> 16u) | (v1 << 16u),
-                (v1 >> 16u) | (v2 << 16u),
-                (v2 >> 16u) | (v3 << 16u),
-                (v3 >> 16u) | (v4 << 16u))
-        : uvec4(v0, v1, v2, v3);
+    if (unaligned) {
+        const uint v4 = data_a_u32[w + 4u];
+        return uvec4((v0 >> 16u) | (v1 << 16u),
+                     (v1 >> 16u) | (v2 << 16u),
+                     (v2 >> 16u) | (v3 << 16u),
+                     (v3 >> 16u) | (v4 << 16u));
+    }
+    return uvec4(v0, v1, v2, v3);
 }
 
-i32vec4 repack4(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
+    // 4 lanes per 256-element Q3_K superblock (64 elements/lane):
+    // each lane loads its qs[0..3], hmask[0..3], and scales+d ONCE and computes all 4 shifts (s=0..3).
+    const uint ib_k = ib_a >> 3u;
+    const bool unaligned = (ib_k & 1u) != 0u;
+    const uint w_base = (ib_k >> 1u) * 55u + (unaligned ? 27u : 0u);
+    const uint half128 = lane_in_blk >> 1u;
+    const uint half16  = lane_in_blk & 1u;
 
-    const uint qs_idx = (iqs_k / 32) * 8 + (iqs_k % 8);
-    const uint qs_shift = ((iqs_k % 32) / 8) * 2;
-    const uint hm_shift = iqs_k / 8;
+    const uvec4 qs    = load_q3k_u32x4(w_base + 8u + (half128 << 3u) + (half16 << 2u), unaligned);
+    const uvec4 hmask = load_q3k_u32x4(w_base + (half16 << 2u), unaligned);
 
-    const uint base = ib_k * 110u;
-    const uvec4 qs    = load_q3k_u32x4(base + 32u + qs_idx * 4u);
-    const uvec4 hmask = load_q3k_u32x4(base + iqs * 4u);
+    const uint sw0 = data_a_u32[w_base + 24u];
+    const uint sw1 = data_a_u32[w_base + 25u];
+    const uint sw2 = data_a_u32[w_base + 26u];
+    uint sc0, sc1, sc2;
+    float d_val;
+    if (unaligned) {
+        const uint sw3 = data_a_u32[w_base + 27u];
+        sc0 = (sw0 >> 16u) | (sw1 << 16u);
+        sc1 = (sw1 >> 16u) | (sw2 << 16u);
+        sc2 = (sw2 >> 16u) | (sw3 << 16u);
+        d_val = unpackHalf2x16(sw3).y;
+    } else {
+        sc0 = sw0;
+        sc1 = sw1;
+        sc2 = sw2;
+        d_val = float(data_a[ib_k].d);
+    }
 
-    // bitwise OR to add 4 if hmask is set, subtract later
-    const uint vals0 = ((    qs.x >> qs_shift) & 0x03030303) |
-                       (((hmask.x >> hm_shift) & 0x01010101) << 2);
-    const uint vals1 = ((    qs.y >> qs_shift) & 0x03030303) |
-                       (((hmask.y >> hm_shift) & 0x01010101) << 2);
-    const uint vals2 = ((    qs.z >> qs_shift) & 0x03030303) |
-                       (((hmask.z >> hm_shift) & 0x01010101) << 2);
-    const uint vals3 = ((    qs.w >> qs_shift) & 0x03030303) |
-                       (((hmask.w >> hm_shift) & 0x01010101) << 2);
+    float acc = 0.0f;
+    [[unroll]] for (uint s = 0u; s < 4u; ++s) {
+        const uint qs_shift = s << 1u;
+        const uint hm_shift = (half128 << 2u) + s;
 
-    // Subtract 4 by twiddling bits rather than using re-packing as mesa
-    // compiles repacking poorly.
-    return i32vec4(int32_t(((vals0 ^ 0x80808080) - 0x04040404) ^ 0x80808080),
-                   int32_t(((vals1 ^ 0x80808080) - 0x04040404) ^ 0x80808080),
-                   int32_t(((vals2 ^ 0x80808080) - 0x04040404) ^ 0x80808080),
-                   int32_t(((vals3 ^ 0x80808080) - 0x04040404) ^ 0x80808080));
-}
+        const uint vals0 = ((qs.x >> qs_shift) & 0x03030303u) | (((hmask.x >> hm_shift) & 0x01010101u) << 2u);
+        const uint vals1 = ((qs.y >> qs_shift) & 0x03030303u) | (((hmask.y >> hm_shift) & 0x01010101u) << 2u);
+        const uint vals2 = ((qs.z >> qs_shift) & 0x03030303u) | (((hmask.z >> hm_shift) & 0x01010101u) << 2u);
+        const uint vals3 = ((qs.w >> qs_shift) & 0x03030303u) | (((hmask.w >> hm_shift) & 0x01010101u) << 2u);
 
-float get_d_scale(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
-    const uint is = iqs_k / 4;
+        const int32_t q_sum = dotPacked4x8EXT(int32_t(vals0), cache_b_qs_q3k[s][0])
+                            + dotPacked4x8EXT(int32_t(vals1), cache_b_qs_q3k[s][1])
+                            + dotPacked4x8EXT(int32_t(vals2), cache_b_qs_q3k[s][2])
+                            + dotPacked4x8EXT(int32_t(vals3), cache_b_qs_q3k[s][3])
+                            - 4 * cache_b_sum_q3k[s];
 
-    const uint base = ib_k * 110u;
-    const uint bo0 = base + 96u + (is & 7u);
-    const uint bo1 = base + 104u + (is & 3u);
-    const uint s0 = (data_a_u32[bo0 >> 2u] >> ((bo0 & 3u) << 3u)) & 0xFFu;
-    const uint s1 = (data_a_u32[bo1 >> 2u] >> ((bo1 & 3u) << 3u)) & 0xFFu;
-    const int scale = int(((s0 >> (4u * (is >> 3u))) & 0xFu) |
-                         (((s1 >> (2u * (is >> 2u))) & 0x3u) << 4u));
-    return float(data_a[ib_k].d) * float(scale - 32);
-}
+        const uint is = (half128 << 3u) | (s << 1u) | half16;
+        const uint s0_w = (s >= 2u) ? sc1 : sc0;
+        const uint byte_sh = (is & 3u) << 3u;
+        const uint s0_b = (s0_w >> byte_sh) & 0xFFu;
+        const uint s1_b = (sc2  >> byte_sh) & 0xFFu;
+        const int  sc   = int(((s0_b >> (4u * half128)) & 0xFu) |
+                              (((s1_b >> (2u * (is >> 2u))) & 0x3u) << 4u)) - 32;
+        acc += float(sc) * cache_b_ds_q3k[s] * float(q_sum);
+    }
 
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
-    int32_t q_sum = 0;
-
-    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
-    const float d_scale = get_d_scale(ib_a, iqs * 4);
-
-    q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs[3]);
-
-    return FLOAT_TYPE(float(cache_b_ds.x) * d_scale * float(q_sum));
+    return FLOAT_TYPE(d_val * acc);
 }
 #endif
 
 #if defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
-// 4-byte loads for Q4_K blocks (144 bytes) and Q5_K blocks (176 bytes)
-i32vec4 repack4(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
+// 8 lanes per 256-element superblock (32 elements/lane): loads qs (and qh) ONCE and serves both nibbles (s=0,1).
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
+    const uint ib_k    = ib_a >> 3u;
+    const uint chunk64 = lane_in_blk >> 1u;
+    const uint half16  = lane_in_blk & 1u;
+    const uint qs_idx  = (chunk64 << 3u) + (half16 << 2u);
 
-    const uint qs_idx = (iqs_k / 16) * 8 + (iqs_k % 8);
-    const uint qs_shift = ((iqs_k % 16) / 8) * 4;
-
-#if defined(DATA_A_Q4_K)
-    const uint32_t vals0 = (data_a_packed32[ib_k].qs[qs_idx    ] >> qs_shift) & 0x0F0F0F0F;
-    const uint32_t vals1 = (data_a_packed32[ib_k].qs[qs_idx + 1] >> qs_shift) & 0x0F0F0F0F;
-    const uint32_t vals2 = (data_a_packed32[ib_k].qs[qs_idx + 2] >> qs_shift) & 0x0F0F0F0F;
-    const uint32_t vals3 = (data_a_packed32[ib_k].qs[qs_idx + 3] >> qs_shift) & 0x0F0F0F0F;
-
-    return i32vec4(vals0, vals1, vals2, vals3);
-#else // defined(DATA_A_Q5_K)
-    const uint qh_idx = iqs;
-    const uint qh_shift = iqs_k / 8;
-
-    return i32vec4(((data_a_packed32[ib_k].qs[qs_idx    ] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx    ] >> qh_shift) & 0x01010101) << 4),
-                   ((data_a_packed32[ib_k].qs[qs_idx + 1] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx + 1] >> qh_shift) & 0x01010101) << 4),
-                   ((data_a_packed32[ib_k].qs[qs_idx + 2] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx + 2] >> qh_shift) & 0x01010101) << 4),
-                   ((data_a_packed32[ib_k].qs[qs_idx + 3] >> qs_shift) & 0x0F0F0F0F) |
-                  (((data_a_packed32[ib_k].qh[qh_idx + 3] >> qh_shift) & 0x01010101) << 4));
+    const uint32_t qs0 = data_a_packed32[ib_k].qs[qs_idx + 0u];
+    const uint32_t qs1 = data_a_packed32[ib_k].qs[qs_idx + 1u];
+    const uint32_t qs2 = data_a_packed32[ib_k].qs[qs_idx + 2u];
+    const uint32_t qs3 = data_a_packed32[ib_k].qs[qs_idx + 3u];
+#if defined(DATA_A_Q5_K)
+    const uint qh_idx = half16 << 2u;
+    const uint32_t qh0 = data_a_packed32[ib_k].qh[qh_idx + 0u];
+    const uint32_t qh1 = data_a_packed32[ib_k].qh[qh_idx + 1u];
+    const uint32_t qh2 = data_a_packed32[ib_k].qh[qh_idx + 2u];
+    const uint32_t qh3 = data_a_packed32[ib_k].qh[qh_idx + 3u];
 #endif
-}
 
-vec2 get_dm_scale(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
-    const uint is = iqs_k / 8;
-
+    const vec2 dm = vec2(data_a_packed32[ib_k].dm);
     const uvec3 scales = uvec3(data_a_packed32[ib_k].scales[0],
                                data_a_packed32[ib_k].scales[1],
                                data_a_packed32[ib_k].scales[2]);
-    const uint scalesoffs = (is & 3) * 8;
 
-    const uint scidx0 = (is < 4) ? 0 : 2;
-    const uint scidxshift0 = scalesoffs;
-    const uint scidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
-    const uint mbidx0 = (is < 4) ? 1 : 2;
-    const uint mbidxshift0 = (is < 4) ? scalesoffs : scalesoffs + 4;
-    const uint mbidxshift1 = (is < 4) ? scalesoffs : scalesoffs + 2;
+    float acc = 0.0f;
+    [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+        const uint qs_shift = s << 2u;
+        uint32_t v0 = (qs0 >> qs_shift) & 0x0F0F0F0Fu;
+        uint32_t v1 = (qs1 >> qs_shift) & 0x0F0F0F0Fu;
+        uint32_t v2 = (qs2 >> qs_shift) & 0x0F0F0F0Fu;
+        uint32_t v3 = (qs3 >> qs_shift) & 0x0F0F0F0Fu;
+#if defined(DATA_A_Q5_K)
+        const uint qh_shift = (chunk64 << 1u) | s;
+        v0 |= ((qh0 >> qh_shift) & 0x01010101u) << 4u;
+        v1 |= ((qh1 >> qh_shift) & 0x01010101u) << 4u;
+        v2 |= ((qh2 >> qh_shift) & 0x01010101u) << 4u;
+        v3 |= ((qh3 >> qh_shift) & 0x01010101u) << 4u;
+#endif
 
-    const uint8_t sc    = uint8_t(((scales[scidx0] >> scidxshift0) & 0xF) | ((scales[0] >> scidxshift1) & 0x30));
-    const uint8_t mbyte = uint8_t(((scales[mbidx0] >> mbidxshift0) & 0xF) | ((scales[1] >> mbidxshift1) & 0x30));
-    u8vec2 scale_dm = u8vec2(sc, mbyte);
+        const int32_t q_sum = dotPacked4x8EXT(int32_t(v0), cache_b_qs_k32[s][0])
+                            + dotPacked4x8EXT(int32_t(v1), cache_b_qs_k32[s][1])
+                            + dotPacked4x8EXT(int32_t(v2), cache_b_qs_k32[s][2])
+                            + dotPacked4x8EXT(int32_t(v3), cache_b_qs_k32[s][3]);
 
-    return FLOAT_TYPEV2(data_a_packed32[ib_k].dm) * FLOAT_TYPEV2(scale_dm);
-}
+        const uint is = (chunk64 << 1u) | s;
+        const uint scalesoffs = (is & 3u) << 3u;
+        const uint scidx0 = (is < 4u) ? 0u : 2u;
+        const uint scidxshift1 = (is < 4u) ? scalesoffs : scalesoffs + 2u;
+        const uint mbidx0 = (is < 4u) ? 1u : 2u;
+        const uint mbidxshift0 = (is < 4u) ? scalesoffs : scalesoffs + 4u;
 
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
-    int32_t q_sum = 0;
+        const uint sc    = ((scales[scidx0] >> scalesoffs)  & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u);
+        const uint mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> scidxshift1) & 0x30u);
 
-    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
-    const vec2 dm_scale = get_dm_scale(ib_a, iqs * 4);
+        acc += cache_b_ds_k32[s].x * (dm.x * float(sc)) * float(q_sum)
+             - (dm.y * float(mbyte)) * (cache_b_ds_k32[s].y * 0.5f);
+    }
 
-    q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs[3]);
-
-    return FLOAT_TYPE(float(cache_b_ds.x) * float(dm_scale.x) * float(q_sum) - float(dm_scale.y) * float(cache_b_ds.y / 2));
+    return FLOAT_TYPE(acc);
 }
 #endif
 
 #if defined(DATA_A_Q6_K)
 // 32-bit aligned loads for Q6_K blocks (210 bytes, 2-byte aligned).
-// ql (bytes 0..127) and qh (bytes 128..191) leave >= 18 bytes before block end,
-// so reading 5 u32 words (20 bytes) is always in bounds of the block.
-uvec4 load_q6k_u32x4(uint byte_off) {
-    const uint w = byte_off >> 2u;
+uvec4 load_q6k_u32x4(uint w, bool unaligned) {
     const uint v0 = data_a_u32[w + 0u];
     const uint v1 = data_a_u32[w + 1u];
     const uint v2 = data_a_u32[w + 2u];
     const uint v3 = data_a_u32[w + 3u];
-    const uint v4 = data_a_u32[w + 4u];
-    return ((byte_off & 2u) != 0u)
-        ? uvec4((v0 >> 16u) | (v1 << 16u),
-                (v1 >> 16u) | (v2 << 16u),
-                (v2 >> 16u) | (v3 << 16u),
-                (v3 >> 16u) | (v4 << 16u))
-        : uvec4(v0, v1, v2, v3);
+    if (unaligned) {
+        const uint v4 = data_a_u32[w + 4u];
+        return uvec4((v0 >> 16u) | (v1 << 16u),
+                     (v1 >> 16u) | (v2 << 16u),
+                     (v2 >> 16u) | (v3 << 16u),
+                     (v3 >> 16u) | (v4 << 16u));
+    }
+    return uvec4(v0, v1, v2, v3);
 }
 
-i32vec4 repack4(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
+// 8 lanes per 256-element superblock (32 elements/lane): loads ql, qh, and d ONCE for both nibbles (s=0,1).
+FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint lane_in_blk) {
+    const uint ib_k = ib_a >> 3u;
+    const bool unaligned = (ib_k & 1u) != 0u;
+    const uint w_base = (ib_k >> 1u) * 105u + (unaligned ? 52u : 0u);
+    const uint half128 = lane_in_blk >> 2u;
+    const uint sub4    = lane_in_blk & 3u;
+    const uint half16  = sub4 & 1u;
 
-    const uint ql_idx = (iqs_k / 32) * 16 + iqs_k % 16;
-    const uint ql_shift = ((iqs_k % 32) / 16) * 4;
+    const uvec4 ql = load_q6k_u32x4(w_base + (half128 << 4u) + (sub4 << 2u), unaligned);
+    const uvec4 qh = load_q6k_u32x4(w_base + 32u + (half128 << 3u) + (half16 << 2u), unaligned);
+    const float d_val = unaligned ? unpackHalf2x16(data_a_u32[w_base + 52u]).y : float(data_a[ib_k].d);
 
-    const uint qh_idx = (iqs_k / 32) * 8 + iqs;
-    const uint qh_shift = ((iqs_k % 32) / 8) * 2;
+    float acc = 0.0f;
+    [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+        const uint ql_shift = s << 2u;
+        const uint qh_shift = (s << 2u) + ((sub4 >> 1u) << 1u);
 
-    const uint base = ib_k * 210u;
-    const uvec4 ql = load_q6k_u32x4(base + ql_idx * 4u);
-    const uvec4 qh = load_q6k_u32x4(base + 128u + qh_idx * 4u);
+        const uint vals0 = ((ql.x >> ql_shift) & 0x0F0F0F0Fu) | (((qh.x >> qh_shift) & 0x03030303u) << 4u);
+        const uint vals1 = ((ql.y >> ql_shift) & 0x0F0F0F0Fu) | (((qh.y >> qh_shift) & 0x03030303u) << 4u);
+        const uint vals2 = ((ql.z >> ql_shift) & 0x0F0F0F0Fu) | (((qh.z >> qh_shift) & 0x03030303u) << 4u);
+        const uint vals3 = ((ql.w >> ql_shift) & 0x0F0F0F0Fu) | (((qh.w >> qh_shift) & 0x03030303u) << 4u);
 
-    const uint vals0 = (( ql.x >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.x >> qh_shift) & 0x03030303) << 4);
-    const uint vals1 = (( ql.y >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.y >> qh_shift) & 0x03030303) << 4);
-    const uint vals2 = (( ql.z >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.z >> qh_shift) & 0x03030303) << 4);
-    const uint vals3 = (( ql.w >> ql_shift) & 0x0F0F0F0F) |
-                       (((qh.w >> qh_shift) & 0x03030303) << 4);
+        const int32_t q_sum = dotPacked4x8EXT(int32_t(vals0), cache_b_qs_k32[s][0])
+                            + dotPacked4x8EXT(int32_t(vals1), cache_b_qs_k32[s][1])
+                            + dotPacked4x8EXT(int32_t(vals2), cache_b_qs_k32[s][2])
+                            + dotPacked4x8EXT(int32_t(vals3), cache_b_qs_k32[s][3])
+                            - 32 * cache_b_sum_k32[s];
 
-    // Subtract 32 by twiddling bits rather than using re-packing as mesa
-    // compiles repacking poorly.
-    return i32vec4(int32_t(((vals0 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
-                   int32_t(((vals1 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
-                   int32_t(((vals2 ^ 0x80808080) - 0x20202020) ^ 0x80808080),
-                   int32_t(((vals3 ^ 0x80808080) - 0x20202020) ^ 0x80808080));
-}
+        const uint is = (half128 << 3u) + (s << 2u) + sub4;
+        const uint bo = (unaligned ? 194u : 192u) + is;
+        const int sc = bitfieldExtract(int(data_a_u32[w_base + (bo >> 2u)]), int((bo & 3u) << 3u), 8);
+        acc += float(sc) * cache_b_ds_k32[s].x * float(q_sum);
+    }
 
-float get_d_scale(uint ib, uint iqs) {
-    const uint ib_k = ib / 8;
-    const uint iqs_k = (ib % 8) * 8 + iqs;
-    const uint bo = ib_k * 210u + 192u + (iqs_k >> 2u);
-    const int sc = bitfieldExtract(int(data_a_u32[bo >> 2u]), int((bo & 3u) << 3u), 8);
-    return float(data_a[ib_k].d) * float(sc);
-}
-
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
-    int32_t q_sum = 0;
-
-    const i32vec4 qs_a = repack4(ib_a, iqs * 4);
-    const float d_scale = get_d_scale(ib_a, iqs * 4);
-
-    q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[0]);
-    q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[1]);
-    q_sum += dotPacked4x8EXT(qs_a.z, cache_b_qs[2]);
-    q_sum += dotPacked4x8EXT(qs_a.w, cache_b_qs[3]);
-
-    return FLOAT_TYPE(float(cache_b_ds.x) * float(d_scale) * float(q_sum));
+    return FLOAT_TYPE(d_val * acc);
 }
 #endif
 

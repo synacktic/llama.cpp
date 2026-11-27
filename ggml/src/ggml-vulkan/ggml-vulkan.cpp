@@ -6607,10 +6607,12 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
-            // On Intel Xe2/Xe3, 4-subgroup WGs (DMMV_WG_SIZE_LARGE) raise occupancy for small/medium M
-            // when k >= 1024 (col_stride = 64 * 16 = 1024) and for unaligned Q3_K up to m <= 8192.
+            // On Intel Xe2/Xe3, 4-subgroup WGs (DMMV_WG_SIZE_LARGE) raise occupancy when k >= col_stride.
+            // Q3_K uses K_PER_ITER=64 (large col_stride=4096); Q4_K/Q5_K/Q6_K use K_PER_ITER=32 (large col_stride=2048).
+            const uint32_t min_k_large = (a_type == GGML_TYPE_Q3_K) ? 4096u :
+                                         (a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q6_K) ? 2048u : 1024u;
             const bool use_large = ctx->device->architecture == vk_device_architecture::INTEL_XE2 &&
-                k >= 1024 && (m <= 2048 || (a_type == GGML_TYPE_Q3_K && m <= 8192));
+                k >= min_k_large && (m <= 2048 || (a_type == GGML_TYPE_Q3_K && m <= 8192));
             dmmv_wg = use_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
@@ -6711,7 +6713,7 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_id(ggml_backend_vk_context
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             const bool use_large = ctx->device->architecture == vk_device_architecture::INTEL_XE2 &&
-                a_type == GGML_TYPE_Q3_K && m <= 512 && k >= 1024;
+                a_type == GGML_TYPE_Q3_K && m <= 512 && k >= 4096;
             dmmv_wg = use_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_id_q8_1_f32[dmmv_wg][a_type];
