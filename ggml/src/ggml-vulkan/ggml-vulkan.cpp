@@ -3667,9 +3667,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const uint32_t small_m_wg = 256u;
         const shader_reduction_mode reduc_sm = SHADER_REDUCTION_MODE_HYBRID;
         for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+            ggml_vk_create_pipeline(device, device->pipeline_dmmv_f32_small_m[i],  "mul_mat_vec_f32_f32_f32_sm",  arr_dmmv_f32_f32_f32_len[reduc_sm],  arr_dmmv_f32_f32_f32_data[reduc_sm],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {small_m_wg, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dmmv_f16_small_m[i],  "mul_mat_vec_f16_f32_f32_sm",  arr_dmmv_f16_f32_f32_len[reduc_sm],  arr_dmmv_f16_f32_f32_data[reduc_sm],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {small_m_wg, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
             ggml_vk_create_pipeline(device, device->pipeline_dmmv_bf16_small_m[i], "mul_mat_vec_bf16_f32_f32_sm", arr_dmmv_bf16_f32_f32_len[reduc_sm], arr_dmmv_bf16_f32_f32_data[reduc_sm], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {small_m_wg, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
         }
+#if defined(GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT)
+        if (device->integer_dot_product) {
+            const uint32_t sg_int = device->subgroup_size_control ? device->subgroup_min_size : device->subgroup_size;
+            for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+                ggml_vk_create_pipeline(device, device->pipeline_dmmv_q3_k_small_m[i], "mul_mat_vec_q3_k_q8_1_f32_sm", arr_dmmv_q3_k_q8_1_f32_len[reduc_sm], arr_dmmv_q3_k_q8_1_f32_data[reduc_sm], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {sg_int * 2, 1, i+1}, 1, true, use_subgroups, sg_int);
+                ggml_vk_create_pipeline(device, device->pipeline_dmmv_q4_k_small_m[i], "mul_mat_vec_q4_k_q8_1_f32_sm", arr_dmmv_q4_k_q8_1_f32_len[reduc_sm], arr_dmmv_q4_k_q8_1_f32_data[reduc_sm], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {sg_int * 4, 1, i+1}, 1, true, use_subgroups, sg_int);
+            }
+        }
+#endif
     }
 
 #undef OCP_DMMV_DATA
@@ -6632,6 +6642,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
 
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
+            if (ctx->device->architecture == vk_device_architecture::INTEL_XE2) {
+                if (a_type == GGML_TYPE_Q3_K && m <= 64 && k >= 2048 && k < 4096 && ctx->device->pipeline_dmmv_q3_k_small_m[num_cols-1]) {
+                    return ctx->device->pipeline_dmmv_q3_k_small_m[num_cols-1];
+                }
+                if (a_type == GGML_TYPE_Q4_K && m <= 64 && k >= 2048 && ctx->device->pipeline_dmmv_q4_k_small_m[num_cols-1]) {
+                    return ctx->device->pipeline_dmmv_q4_k_small_m[num_cols-1];
+                }
+            }
             // On Intel Xe2/Xe3, 4-subgroup WGs (DMMV_WG_SIZE_LARGE) raise occupancy when k >= col_stride.
             // Q3_K uses K_PER_ITER=64 (large col_stride=4096); Q4_K/Q5_K/Q6_K use K_PER_ITER=32 (large col_stride=2048).
             const uint32_t min_k_large = (a_type == GGML_TYPE_Q3_K) ? 4096u :
@@ -6643,11 +6661,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
     }
 
-    if (b_type == GGML_TYPE_F32 && m <= 8 && k >= 1024 && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture == vk_device_architecture::INTEL_XE2) {
-        if (a_type == GGML_TYPE_F16 && ctx->device->pipeline_dmmv_f16_small_m[num_cols-1]) {
+    if (b_type == GGML_TYPE_F32 && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture == vk_device_architecture::INTEL_XE2) {
+        if (m <= 8 && k >= 1024 && a_type == GGML_TYPE_F32 && ctx->device->pipeline_dmmv_f32_small_m[num_cols-1]) {
+            return ctx->device->pipeline_dmmv_f32_small_m[num_cols-1];
+        }
+        if (((m <= 8 && k >= 1024) || (m <= 64 && k >= 4096)) && a_type == GGML_TYPE_F16 && ctx->device->pipeline_dmmv_f16_small_m[num_cols-1]) {
             return ctx->device->pipeline_dmmv_f16_small_m[num_cols-1];
         }
-        if (a_type == GGML_TYPE_BF16 && ctx->device->pipeline_dmmv_bf16_small_m[num_cols-1]) {
+        if (m <= 8 && k >= 1024 && a_type == GGML_TYPE_BF16 && ctx->device->pipeline_dmmv_bf16_small_m[num_cols-1]) {
             return ctx->device->pipeline_dmmv_bf16_small_m[num_cols-1];
         }
     }
@@ -16568,8 +16589,9 @@ bool ggml_vk_can_fuse_rms_norm_mul_rope(ggml_backend_vk_context * ctx, const str
         return false;
     }
 
-    // only norm/neox are handled in the shader
-    if (mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_NORMAL) {
+    // norm/neox/mrope/imrope are handled in the shader
+    if (mode != GGML_ROPE_TYPE_NEOX && mode != GGML_ROPE_TYPE_NORMAL &&
+        mode != GGML_ROPE_TYPE_MROPE && mode != GGML_ROPE_TYPE_IMROPE) {
         return false;
     }
 
@@ -17417,6 +17439,25 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             current_set.push_back(first_unused + 2);
         } else {
             current_set.push_back(first_unused);
+            if (graph->nodes[first_unused]->op == GGML_OP_UNARY &&
+                ggml_vk_unary_mul_op_index(ggml_get_unary_op(graph->nodes[first_unused])) >= 0) {
+                for (int k = first_unused + 1; k < std::min(first_unused + 15, graph->n_nodes); ++k) {
+                    if (used[k]) {
+                        continue;
+                    }
+                    ggml_tensor * mul = graph->nodes[k];
+                    if (mul->op != GGML_OP_MUL || (mul->src[0] != graph->nodes[first_unused] && mul->src[1] != graph->nodes[first_unused])) {
+                        continue;
+                    }
+                    ggml_tensor * other = (mul->src[0] == graph->nodes[first_unused]) ? mul->src[1] : mul->src[0];
+                    if ((other->op == GGML_OP_NONE || used_node_set.find(other) != used_node_set.end()) &&
+                        ggml_vk_can_fuse_unary_mul(graph, first_unused, k)) {
+                        current_set.push_back(k);
+                        used[k] = true;
+                        break;
+                    }
+                }
+            }
         }
 
         // Loop through the next N nodes. Grab any that don't depend on other nodes that
@@ -17426,12 +17467,37 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
         const int NUM_TO_CHECK = lookahead;
-        for (int j = first_unused + (int) current_set.size(); j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
-            if (used[j]) {
+        for (int j = first_unused + 1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
+            if (used[j] || std::find(current_set.begin(), current_set.end(), j) != current_set.end()) {
                 continue;
             }
             if (is_empty(graph->nodes[j])) {
                 continue;
+            }
+            // Don't pull a fusible UNARY ahead of its sole MUL consumer before the MUL's other input is ready.
+            if (graph->nodes[j]->op == GGML_OP_UNARY &&
+                ggml_vk_unary_mul_op_index(ggml_get_unary_op(graph->nodes[j])) >= 0) {
+                bool defer_for_mul = false;
+                for (int k = j + 1; k < std::min(j + 32, graph->n_nodes); ++k) {
+                    if (used[k]) {
+                        continue;
+                    }
+                    ggml_tensor * mul = graph->nodes[k];
+                    if (mul->op == GGML_OP_MUL && (mul->src[0] == graph->nodes[j] || mul->src[1] == graph->nodes[j]) &&
+                        ggml_vk_can_fuse_unary_mul(graph, j, k)) {
+                        ggml_tensor * other = (mul->src[0] == graph->nodes[j]) ? mul->src[1] : mul->src[0];
+                        const int idxs[2] = { j, k };
+                        const ggml_op ops[2] = { GGML_OP_UNARY, GGML_OP_MUL };
+                        if (other->op != GGML_OP_NONE && used_node_set.find(other) == used_node_set.end() &&
+                            ggml_can_fuse_subgraph_ext(graph, idxs, 2, ops, &k, 1)) {
+                            defer_for_mul = true;
+                            break;
+                        }
+                    }
+                }
+                if (defer_for_mul) {
+                    continue;
+                }
             }
             // Protect every interior QSA node (not just the start): the mask branch is
             // independent, so it gets pulled out and breaks keep_pattern otherwise.
