@@ -3636,6 +3636,17 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #endif // GGML_VULKAN_INTEGER_DOT_GLSLC_SUPPORT
     }
 
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE2 && use_subgroups &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 256u &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256u) {
+        const uint32_t small_m_wg = 256u;
+        const shader_reduction_mode reduc_sm = SHADER_REDUCTION_MODE_HYBRID;
+        for (uint32_t i = 0; i < mul_mat_vec_max_cols; ++i) {
+            ggml_vk_create_pipeline(device, device->pipeline_dmmv_f16_small_m[i],  "mul_mat_vec_f16_f32_f32_sm",  arr_dmmv_f16_f32_f32_len[reduc_sm],  arr_dmmv_f16_f32_f32_data[reduc_sm],  "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {small_m_wg, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
+            ggml_vk_create_pipeline(device, device->pipeline_dmmv_bf16_small_m[i], "mul_mat_vec_bf16_f32_f32_sm", arr_dmmv_bf16_f32_f32_len[reduc_sm], arr_dmmv_bf16_f32_f32_data[reduc_sm], "main", mul_mat_vec_num_bindings, sizeof(vk_mat_vec_push_constants), {1, 1, 1}, {small_m_wg, 1, i+1}, 1, false, use_subgroups, force_subgroup_size);
+        }
+    }
+
 #undef OCP_DMMV_DATA
 #undef OCP_DMMV_LEN
 
@@ -6603,6 +6614,15 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             dmmv_wg = use_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
         }
         return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32[dmmv_wg][a_type][num_cols-1];
+    }
+
+    if (b_type == GGML_TYPE_F32 && m <= 8 && k >= 1024 && ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture == vk_device_architecture::INTEL_XE2) {
+        if (a_type == GGML_TYPE_F16 && ctx->device->pipeline_dmmv_f16_small_m[num_cols-1]) {
+            return ctx->device->pipeline_dmmv_f16_small_m[num_cols-1];
+        }
+        if (a_type == GGML_TYPE_BF16 && ctx->device->pipeline_dmmv_bf16_small_m[num_cols-1]) {
+            return ctx->device->pipeline_dmmv_bf16_small_m[num_cols-1];
+        }
     }
 
     return b_type == GGML_TYPE_F32 ? ctx->device->pipeline_dequant_mul_mat_vec_f32_f32[dmmv_wg][a_type][num_cols-1] : ctx->device->pipeline_dequant_mul_mat_vec_f16_f32[dmmv_wg][a_type][num_cols-1];
