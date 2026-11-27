@@ -4311,6 +4311,20 @@ ggml_tensor * llm_graph_context::build_conv_step(
     const size_t cell_offs = inp->mctx->get_head()*row_size + offs;
 
     if (cparams.n_rs_seq == 0) {
+        const ggml_tensor * p_base = past;
+        size_t p_offs = 0;
+        while (p_base && p_base->view_src) {
+            p_offs += p_base->view_offs;
+            p_base = p_base->view_src;
+        }
+        const char * buf_name = (s && s->buffer) ? ggml_backend_buffer_name(s->buffer) : nullptr;
+        const bool can_inplace = p_base == s && p_offs == cell_offs && n_seqs == 1 && n_tokens <= 8 &&
+            buf_name && (std::strncmp(buf_name, "Vulkan", 6) == 0 || std::strncmp(buf_name, "CPU", 3) == 0);
+        if (can_inplace) {
+            r->op_params[4] |= 2;
+            ggml_build_forward_expand(gf, r);
+            return out;
+        }
         ggml_tensor * state = ggml_view_2d(ctx0, r, n_cols*channels, n_seqs, ggml_row_size(r->type, n_cols*channels), tail_offs);
         ggml_tensor * cell  = ggml_view_2d(ctx0, s, n_cols*channels, n_seqs, row_size, cell_offs);
         ggml_build_forward_expand(gf, ggml_cpy(ctx0, state, cell));

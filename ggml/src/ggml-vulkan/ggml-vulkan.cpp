@@ -8532,7 +8532,9 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const uint32_t T      = (uint32_t) cur->ne[1];
     const uint32_t n_seqs = (uint32_t) cur->ne[2];
     const uint32_t n_dyn_heads = dyn ? (uint32_t) dyn->ne[1] : 1;
-    const uint32_t tile_t = (T <= 8u) ? T : (T <= 64u ? 8u : 32u);
+    const uint32_t tail_flags  = (uint32_t) ggml_get_op_params_i32(dst, 4);
+    const bool     in_place    = (tail_flags & 2u) != 0u;
+    const uint32_t tile_t = (in_place || T <= 8u) ? T : (T <= 64u ? 8u : 32u);
     const uint32_t n_tiles = CEIL_DIV(T, tile_t);
 
     vk_op_conv_step_push_constants pc = {
@@ -8545,7 +8547,7 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
         dyn ? 1u : 0u, C / n_dyn_heads, n_dyn_heads, 0,
         ggml_get_op_params_i32(dst, 3) > 0 ? (uint32_t) ggml_get_op_params_i32(dst, 3) : (uint32_t) w->ne[0] - 1,
         tile_t,
-        ggml_get_op_params_i32(dst, 4) != 0 ? 1u : 0u,
+        tail_flags,
     };
     init_pushconst_tensor_offsets(ctx, pc, past, cur, w, dyn, dst);
 
@@ -14353,6 +14355,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
                     break;
                 }
             }
+            if (cur_node->op == GGML_OP_CONV_STEP && (ggml_get_op_params_i32(cur_node, 4) & 2) != 0) {
+                if (overlaps_unsynced(cur_node->src[0], ctx->unsynced_nodes_read) || overlaps_unsynced(cur_node->src[0], ctx->unsynced_nodes_written)) {
+                    need_sync = true;
+                    break;
+                }
+            }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {
                     continue;
@@ -14387,6 +14395,9 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             }
             if (cur_node->op == GGML_OP_GATED_DELTA_NET && ggml_get_op_params_i32(cur_node, 4) != 0) {
                 ctx->unsynced_nodes_written.push_back(cur_node->src[5]);
+            }
+            if (cur_node->op == GGML_OP_CONV_STEP && (ggml_get_op_params_i32(cur_node, 4) & 2) != 0) {
+                ctx->unsynced_nodes_written.push_back(cur_node->src[0]);
             }
             for (uint32_t j = 0; j < GGML_MAX_SRC; ++j) {
                 if (!cur_node->src[j]) {

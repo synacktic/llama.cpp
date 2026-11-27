@@ -24,15 +24,19 @@ layout(push_constant) uniform parameter
     uint n_tail; uint tile_t; uint tail_ch_first;
 };
 
-layout(binding = 0, std430) readonly buffer P { float data_p[]; };
+layout(binding = 0, std430) buffer P { float data_p[]; };
 layout(binding = 1, std430) readonly buffer X { float data_x[]; };
 layout(binding = 2, std430) readonly buffer W { float data_w[]; };
 layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
 layout(binding = 4, std430) readonly buffer Y { float data_y[]; };   // dynamic taps [nc, n_heads, T*n_seqs]
 
 void write_tail(const uint c, const uint s, const uint ti, const float v) {
+    if ((tail_ch_first & 2u) != 0u) {
+        data_p[p_offset + s*p_nb2 + c*p_nb1 + ti*p_nb0] = v;
+        return;
+    }
     const uint base = d_offset + C*T*n_seqs;
-    if (tail_ch_first != 0u) {
+    if ((tail_ch_first & 1u) != 0u) {
         data_d[base + (s*n_tail + ti)*C + c] = v;
     } else {
         data_d[base + (s*C + c)*n_tail + ti] = v;
