@@ -26,6 +26,7 @@ layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) buffer OV4 {vec4 data_ov4[];};
+layout (binding = 5) buffer OF {float data_o[];};
 layout (binding = 6) readonly buffer BT {float data_bt[];};
 layout (binding = 6) readonly buffer BTV4 {vec4 data_btv4[];};
 layout (binding = 7) readonly buffer BI {int data_bi[];};
@@ -57,6 +58,8 @@ layout (push_constant) uniform parameter
     uint flag;
     float scale;
     uint n_bias_bins;
+    uint split_kv;
+    uint k_num;
 } p;
 
 layout (constant_id = 0) const uint WorkGroupSize = 512;
@@ -208,12 +211,14 @@ void main() {
     const uint sg = gl_SubgroupID;
     const uint wg_lane = sg * SubGroupSize + lane;
 
+    const bool split_k = p.k_num > 1u;
     const uint pv_ratio = p.neq2 / p.nev2;
     const uint head_q_idx = gl_WorkGroupID.x;
     const uint head_k_idx = (head_q_idx * gqa_fold) / qk_ratio;
     const uint head_v_idx = (head_q_idx * gqa_fold) / pv_ratio;
     const uint out_r = gl_WorkGroupID.y;
-    const uint batch_idx = gl_WorkGroupID.z;
+    const uint split_idx = split_k ? (gl_WorkGroupID.z % p.k_num) : 0u;
+    const uint batch_idx = split_k ? (gl_WorkGroupID.z / p.k_num) : gl_WorkGroupID.z;
     const uint batch_k_idx = batch_idx / (p.neq3 / p.nek3);
     const uint batch_v_idx = batch_idx / (p.neq3 / p.nev3);
     const uint head_mask_idx = head_q_idx % p.nem2;
@@ -269,13 +274,18 @@ void main() {
     const uint v_base = batch_v_idx * p.nbv3 + head_v_idx * p.nbv2;
     const uint k_cols_m2x4 = HSK / 8u;
 
+    const uint loop_beg = split_k ? ((split_idx * p.split_kv) / step_p) : 0u;
+    const uint kv_end = split_k ? min(p.nek1, (split_idx + 1u) * p.split_kv) : p.nek1;
+    const uint loop_end = (kv_end + step_p - 1u) / step_p;
+    const uint p_beg = loop_beg * step_p;
+
     uint k_off[kv_loops];
     uint ksh_m2x4[kv_loops];
     [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
         const uint fidx = idx * WorkGroupSize + wg_lane;
         const uint r = fidx / k_cols_m2x4;
         const uint c8 = fidx % k_cols_m2x4;
-        k_off[idx] = k_base_m2x4 + r * k_stride_m2x4 + c8;
+        k_off[idx] = k_base_m2x4 + (p_beg + r) * k_stride_m2x4 + c8;
         ksh_m2x4[idx] = ((c8 >> 1u) * step_p * TK + r * TK) / 8u + (c8 & 1u);
     }
 
@@ -284,7 +294,7 @@ void main() {
     const bool mask_row_valid = !partial_row_mask || (q_row_raw < p.nem1);
     if (!mask_in_shmem) {
         const uint m_row_clamped = min(q_row_raw, p.nem1 - 1u);
-        m_direct_off = m_head_base + m_row_clamped * p.nek1;
+        m_direct_off = m_head_base + m_row_clamped * p.nek1 + p_beg;
         if (!seq_boundary_check) {
             m_direct_off /= 4u;
         }
@@ -297,13 +307,12 @@ void main() {
         const uint tok_idx = batch_idx * p.neq1 + q_row_clamped;
         bias_tbl_base = (tok_idx * p.neq2 + head_q) * p.n_bias_bins;
         total_bt_elems = p.neq1 * p.neq2 * p.neq3 * p.n_bias_bins;
-        bidx_offset = tok_idx * p.nek1;
+        bidx_offset = tok_idx * p.nek1 + p_beg;
         if (!seq_boundary_check) {
             bidx_offset /= 4u;
         }
     }
 
-    const uint loop_count = (p.nek1 + step_p - 1u) / step_p;
     const uint k_seq_boundary = ((p.nek1 - 1u) * p.nbk1 + batch_k_idx * p.nbk3 + head_k_idx * p.nbk2 + HSK) / 8u - 1u;
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
     const float16_t NEG_F16_MAX_OVER_2 = float16_t(NEG_FLT_MAX_OVER_2);
@@ -315,10 +324,10 @@ void main() {
     const uint r_self = sg * TN + lane;
     const uint msh_row_off = msh_base + (sg_o_r_row * TN + lane) * step_p;
 
-    for (uint loop = 0; loop < loop_count; ++loop) {
+    for (uint loop = loop_beg; loop < loop_end; ++loop) {
         const uint p_start = loop * step_p;
-        const bool is_last = seq_boundary_check && (loop + 1u == loop_count);
-        const uint valid_slot = loop % 3u;
+        const bool is_last = seq_boundary_check && (p_start + step_p > p.nek1);
+        const uint valid_slot = (loop - loop_beg) % 3u;
 
         // Stage 1: All subgroups cooperatively load K -> Region A and mask -> Region E.
         [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
@@ -375,7 +384,7 @@ void main() {
         if (mask_in_shmem && !seq_boundary_check) {
             const bool any_valid = (U32Poolsh.U32sh[valid_u32_base + valid_slot] != 0u);
             if (wg_lane == 0u) {
-                U32Poolsh.U32sh[valid_u32_base + ((loop + 2u) % 3u)] = 0u;
+                U32Poolsh.U32sh[valid_u32_base + ((loop - loop_beg + 2u) % 3u)] = 0u;
             }
             if (!any_valid) {
                 if (indexed_bias) {
@@ -640,6 +649,23 @@ void main() {
 
     Mf = F32Poolsh.F32sh[sg_o_r * TN + lane];
     Lf = F32Poolsh.F32sh[Wr + sg_o_r * TN + lane];
+
+    if (split_k) {
+        if (q_row_raw < p.neq1) {
+            const uint row_slot = split_idx + p.k_num * (q_row_raw + p.neq1 * batch_idx);
+            const uint o_offset = (HSV * p.neq2 * row_slot + HSV * head_q + sg_o_c * Bc) / 4u;
+            [[unroll]] for (uint o_chunk = 0; o_chunk < Bc / 4u; ++o_chunk) {
+                data_ov4[o_offset + o_chunk] = vec4(Of[4u * o_chunk + 0u], Of[4u * o_chunk + 1u],
+                                                    Of[4u * o_chunk + 2u], Of[4u * o_chunk + 3u]);
+            }
+            if (sg_o_c == 0u) {
+                const uint lm_base = HSV * p.neq2 * p.neq1 * p.neq3 * p.k_num + p.neq2 * 2u * row_slot;
+                data_o[lm_base + head_q] = Lf;
+                data_o[lm_base + p.neq2 + head_q] = Mf;
+            }
+        }
+        return;
+    }
 
     float Lfrcp;
     if ((p.flag & SINK_ENABLE_BIT) != 0u) {

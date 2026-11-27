@@ -197,6 +197,8 @@ struct vk_xe_fa_push_constants {
     uint32_t flag;
     float scale;
     uint32_t n_bias_bins;
+    uint32_t split_kv;
+    uint32_t k_num;
 };
 
 struct vk_op_push_constants {

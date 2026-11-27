@@ -10204,7 +10204,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                              (uint32_t)nem1, (uint32_t)nem2, (uint32_t)nem3,
                                              q_stride, head_stride_q, row_stride_k, head_stride_k, row_stride_v, head_stride_v,
                                              batch_stride_q, batch_stride_k, batch_stride_v, batch_stride_o,
-                                             ((sinks != nullptr) ? (1u << 16) : 0u) | (sinks_per_tok ? (1u << 17) : 0u), scale, n_bias_bins };
+                                             ((sinks != nullptr) ? (1u << 16) : 0u) | (sinks_per_tok ? (1u << 17) : 0u), scale, n_bias_bins,
+                                             (uint32_t)nek1, 1u };
 
         if (xe_fa_use_2phases) {
             auto to_fp16_vk_0 = ggml_vk_get_cpy_pipeline(ctx, q, nullptr, GGML_TYPE_F16);
@@ -10245,9 +10246,49 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             ctx->prealloc_x_need_sync = true;
         } else {
             ggml_pipeline_request_descriptor_sets(ctx, xe_fa_pipeline, 1);
-            ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline,
-                { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, bt_buf, bi_buf },
-                pc_xe_fa, { (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3 });
+            // L3-resident Split-K for D=256 Split-D prefill: slice KV so all KV heads' slice fits in L3 while
+            // keeping x=head_q_idx, y=out_r so concurrent head groups share data_m in L1/L2/L3.
+            static const uint32_t sd_split_kv_cfg = getenv("GGML_VK_XE_FA_SD_SPLIT_KV") ? (uint32_t) atoi(getenv("GGML_VK_XE_FA_SD_SPLIT_KV")) : 4096u;
+            const bool is_sd = xe_fa_pipeline->name == "xe_fa_prefill_sd";
+            uint32_t sd_split_kv = 0u;
+            uint32_t sd_k_num = 1u;
+            if (is_sd && sd_split_kv_cfg >= 128u && neq1 >= 128 && (uint32_t) nek1 > sd_split_kv_cfg &&
+                nb3 == (size_t) neq1 * neq2 * HSV * sizeof(float)) {
+                const uint32_t p_step = xe_fa_params.prefill_params.p_per_iter;
+                sd_split_kv = CEIL_DIV(sd_split_kv_cfg, p_step) * p_step;
+                sd_k_num = CEIL_DIV((uint32_t) nek1, sd_split_kv);
+                const uint64_t sd_split_sz = (HSV * (uint64_t) ne1 * sizeof(float) + (uint64_t) ne1 * sizeof(float) * 2) * (uint64_t) sd_k_num * ne2 * ne3;
+                if (sd_k_num <= 1u || sd_split_sz > ctx->device->properties.limits.maxStorageBufferRange ||
+                    (uint64_t) sd_k_num * neq3 > ctx->device->properties.limits.maxComputeWorkGroupCount[2]) {
+                    sd_k_num = 1u;
+                } else {
+                    if (ctx->prealloc_size_split_k < sd_split_sz) {
+                        ctx->prealloc_size_split_k = sd_split_sz;
+                        ggml_vk_preallocate_buffers(ctx, subctx);
+                    }
+                    if (ctx->prealloc_split_k_need_sync) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                    }
+                    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
+                    pc_xe_fa.split_kv = sd_split_kv;
+                    pc_xe_fa.k_num = sd_k_num;
+                    vk_subbuffer sd_split_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+                    ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline,
+                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, sd_split_buf, bt_buf, bi_buf },
+                        pc_xe_fa, { (uint32_t) neq2, (uint32_t) neq1, sd_k_num * (uint32_t) neq3 });
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t) ne1, (uint32_t) ne2, (uint32_t) ne3, sd_k_num, sinks_mode };
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                        { sd_split_buf, sinks_buf, dst_buf },
+                        pc2, { (uint32_t) ne1, HSV, (uint32_t)(ne2 * ne3) });
+                    ctx->prealloc_split_k_need_sync = true;
+                }
+            }
+            if (sd_k_num == 1u) {
+                ggml_vk_dispatch_pipeline(ctx, subctx, xe_fa_pipeline,
+                    { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, bt_buf, bi_buf },
+                    pc_xe_fa, { (uint32_t)neq2, (uint32_t)neq1, (uint32_t)neq3 });
+            }
         }
     } else if (split_k > 1) {
         ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
