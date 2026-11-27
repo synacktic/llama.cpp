@@ -2996,7 +2996,8 @@ void ggml_compute_forward_conv_step(
     const int64_t T      = cur->ne[1];
     const int64_t n_seqs = cur->ne[2];
 
-    const int64_t n_tail = ggml_get_op_params_i32(dst, 3) > 0 ? ggml_get_op_params_i32(dst, 3) : nc - 1;
+    const int64_t n_tail        = ggml_get_op_params_i32(dst, 3) > 0 ? ggml_get_op_params_i32(dst, 3) : nc - 1;
+    const bool    tail_ch_first = ggml_get_op_params_i32(dst, 4) != 0;
 
     float * out   = (float *) dst->data;
     float * state = out + C*T*n_seqs;
@@ -3029,8 +3030,14 @@ void ggml_compute_forward_conv_step(
             }
             out[(s*T + t)*C + c] = o;
         }
-        for (int64_t k = 0; k < n_tail; ++k) {
-            state[(s*C + c)*n_tail + k] = x[nc - 1 + T - n_tail + k];
+        if (tail_ch_first) {
+            for (int64_t k = 0; k < n_tail; ++k) {
+                state[(s*n_tail + k)*C + c] = x[nc - 1 + T - n_tail + k];
+            }
+        } else {
+            for (int64_t k = 0; k < n_tail; ++k) {
+                state[(s*C + c)*n_tail + k] = x[nc - 1 + T - n_tail + k];
+            }
         }
     }
 }

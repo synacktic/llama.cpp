@@ -8509,22 +8509,27 @@ void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_t
     const vk_subbuffer y_buf = dyn ? ggml_vk_tensor_subbuffer(ctx, dyn, true) : w_buf;
 
     const uint32_t C      = (uint32_t) w->ne[1];
+    const uint32_t T      = (uint32_t) cur->ne[1];
     const uint32_t n_seqs = (uint32_t) cur->ne[2];
     const uint32_t n_dyn_heads = dyn ? (uint32_t) dyn->ne[1] : 1;
+    const uint32_t tile_t = (T <= 8u) ? T : (T <= 64u ? 8u : 32u);
+    const uint32_t n_tiles = CEIL_DIV(T, tile_t);
 
     vk_op_conv_step_push_constants pc = {
-        C, (uint32_t) cur->ne[1], n_seqs, (uint32_t) w->ne[0],
-        ggml_vk_nb_elem(past, 1), ggml_vk_nb_elem(past, 2),
+        C, T, n_seqs, (uint32_t) w->ne[0],
+        ggml_vk_nb_elem(past, 0), ggml_vk_nb_elem(past, 1), ggml_vk_nb_elem(past, 2),
         ggml_vk_nb_elem(cur, 1), ggml_vk_nb_elem(cur, 2),
         ggml_vk_nb_elem(w, 1),
         0, 0, 0, 0,
         ggml_get_op_params_f32(dst, 0), (uint32_t) ggml_get_op_params_i32(dst, 1),
         dyn ? 1u : 0u, C / n_dyn_heads, n_dyn_heads, 0,
         ggml_get_op_params_i32(dst, 3) > 0 ? (uint32_t) ggml_get_op_params_i32(dst, 3) : (uint32_t) w->ne[0] - 1,
+        tile_t,
+        ggml_get_op_params_i32(dst, 4) != 0 ? 1u : 0u,
     };
     init_pushconst_tensor_offsets(ctx, pc, past, cur, w, dyn, dst);
 
-    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, c_buf, w_buf, d_buf, y_buf }, pc, { C, n_seqs, 1 });
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, c_buf, w_buf, d_buf, y_buf }, pc, { C, n_tiles, n_seqs });
 }
 
 void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {

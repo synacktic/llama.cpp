@@ -271,10 +271,8 @@ ggml_tensor * llama_model_inkling2::graph::convolve(
 
     ggml_tensor * past = ggml_view_3d(ctx0, history, n_conv - 1, n_channels, n_seqs, history->nb[1], history->nb[2], offset*history->nb[1]);
 
-    // folded weights, decode and small batches (speculative verify): one fused conv step (conv + history store, the dynamic
-    // taps added per token in the kernel). Measured on the B390: decode +1.4% (inkling); prefill slower (the step walks the
-    // tokens serially, fine for a few); no gain for the qwen3next/qwen35moe convolutions.
-    if (folded() && can_conv_step() && n_seq_tokens <= 8) {
+    // folded weights: one fused tiled conv step (conv + history store, dynamic taps added per token in the kernel).
+    if (folded() && can_conv_step()) {
         ggml_tensor * c3 = ggml_reshape_3d(ctx0, cur, n_channels, n_seq_tokens, n_seqs);
         const size_t offs = offset*(n_conv - 1)*ggml_element_size(state);
         ggml_tensor * out;

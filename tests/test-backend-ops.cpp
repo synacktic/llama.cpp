@@ -2470,20 +2470,31 @@ struct test_conv_step : public test_case {
     const float scale;
     const int64_t n_dyn_heads; // 0: no dynamic taps
     const int64_t n_extra;     // state tail beyond n_conv-1 (rollback snapshots)
+    const bool past_ch_first;  // transposed [C, n_conv-1, n_seqs] -> strided past
+    const bool tail_ch_first;  // channels-first state tail [C, n_tail, n_seqs]
 
     std::string vars() override {
-        return VARS_TO_STR8(C, T, n_seqs, n_conv, silu, scale, n_dyn_heads, n_extra);
+        return VARS_TO_STR8(C, T, n_seqs, n_conv, silu, scale, n_dyn_heads, n_extra) + "," +
+               VARS_TO_STR2(past_ch_first, tail_ch_first);
     }
 
     test_conv_step(int64_t C = 1024, int64_t T = 1, int64_t n_seqs = 1, int64_t n_conv = 4, bool silu = false, float scale = 1.0f,
-                   int64_t n_dyn_heads = 0, int64_t n_extra = 0)
-        : C(C), T(T), n_seqs(n_seqs), n_conv(n_conv), silu(silu), scale(scale), n_dyn_heads(n_dyn_heads), n_extra(n_extra) {}
+                   int64_t n_dyn_heads = 0, int64_t n_extra = 0, bool past_ch_first = false, bool tail_ch_first = false)
+        : C(C), T(T), n_seqs(n_seqs), n_conv(n_conv), silu(silu), scale(scale), n_dyn_heads(n_dyn_heads), n_extra(n_extra),
+          past_ch_first(past_ch_first), tail_ch_first(tail_ch_first) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
-        // the past is a view at a channel offset of a wider state, as in the models
-        ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, C + 64, n_seqs);
-        ggml_set_name(hist, "hist");
-        ggml_tensor * past = ggml_view_3d(ctx, hist, n_conv - 1, C, n_seqs, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
+        ggml_tensor * past;
+        if (past_ch_first) {
+            ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, n_conv - 1, n_seqs);
+            ggml_set_name(hist, "hist");
+            past = ggml_transpose(ctx, hist);
+        } else {
+            // the past is a view at a channel offset of a wider state, as in the models
+            ggml_tensor * hist = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv - 1, C + 64, n_seqs);
+            ggml_set_name(hist, "hist");
+            past = ggml_view_3d(ctx, hist, n_conv - 1, C, n_seqs, hist->nb[1], hist->nb[2], 32*hist->nb[1]);
+        }
         ggml_tensor * cur  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, T, n_seqs);
         ggml_tensor * w    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_conv, C);
         ggml_set_name(cur, "cur");
@@ -2494,8 +2505,11 @@ struct test_conv_step : public test_case {
             dyn = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_conv, n_dyn_heads, T*n_seqs);
             ggml_set_name(dyn, "dyn");
         }
-        if (n_extra > 0) {
+        if (n_extra > 0 || tail_ch_first) {
             out = ggml_conv_step_ext(ctx, past, cur, w, dyn, scale, silu, (int) (n_conv - 1 + n_extra));
+            if (tail_ch_first) {
+                out->op_params[4] = 1;
+            }
         } else if (dyn) {
             out = ggml_conv_step_dyn(ctx, past, cur, w, dyn, scale, silu);
         } else {
@@ -12417,6 +12431,13 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_step(300, 1, 1, 4, silu, 0.5f, 0, 1));
         test_cases.emplace_back(new test_conv_step(100, 5, 3, 2, silu, 1.0f, 0, 5));
         test_cases.emplace_back(new test_conv_step(256, 4, 2, 4, silu, 1.0f, 4));
+        // tiled batch prefill, strided past, and channels-first tail (rs_replay + inkling prefill)
+        test_cases.emplace_back(new test_conv_step(2304, 128, 1, 4, silu, 0.3333333f, 8, 4));
+        test_cases.emplace_back(new test_conv_step(1024, 257, 2, 4, silu, 1.0f, 8, 3));
+        test_cases.emplace_back(new test_conv_step(8192, 1, 1, 4, silu, 1.0f, 0, 0, true, true));
+        test_cases.emplace_back(new test_conv_step(8192, 17, 1, 4, silu, 1.0f, 0, 17, true, true));
+        test_cases.emplace_back(new test_conv_step(8192, 1024, 1, 4, silu, 1.0f, 0, 0, true, true));
+        test_cases.emplace_back(new test_conv_step(300, 65, 2, 4, silu, 1.0f, 0, 5, true, true));
     }
 
     for (int64_t k : {0, 1, 4, 7}) {

@@ -56,6 +56,16 @@ struct llm_build_delta_net_base : public llm_graph_context {
             int64_t              conv_channels,
             int                  il);
 
+    // fused causal short-conv + state store + SiLU using GGML_OP_CONV_STEP when available
+    // (eliminates rs_replay CONCAT + CONT(transpose) + SSM_CONV + SILU)
+    ggml_tensor * build_conv_silu(
+            llm_graph_input_rs * inp,
+            ggml_tensor *        conv_states_all,
+            ggml_tensor *        qkv_mixed,
+            ggml_tensor *        conv_kernel,
+            int64_t              conv_channels,
+            int                  il);
+
     ggml_tensor * build_kda_conv1d(
             llm_graph_input_rs * inp,
             ggml_tensor *        conv_states_all,

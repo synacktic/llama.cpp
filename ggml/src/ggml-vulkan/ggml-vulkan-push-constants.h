@@ -287,13 +287,13 @@ struct vk_op_depth_mix_push_constants {
 
 struct vk_op_conv_step_push_constants {
     uint32_t C; uint32_t T; uint32_t n_seqs; uint32_t nc;
-    uint32_t p_nb1; uint32_t p_nb2;
+    uint32_t p_nb0; uint32_t p_nb1; uint32_t p_nb2;
     uint32_t c_nb1; uint32_t c_nb2;
     uint32_t w_nb1;
     uint32_t p_offset; uint32_t c_offset; uint32_t w_offset; uint32_t d_offset;
     float scale; uint32_t silu;
     uint32_t has_dyn; uint32_t ch_per_head; uint32_t n_heads; uint32_t y_offset;
-    uint32_t n_tail;
+    uint32_t n_tail; uint32_t tile_t; uint32_t tail_ch_first;
 };
 
 struct vk_op_rel_mask_push_constants {

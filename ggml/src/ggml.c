@@ -3201,7 +3201,9 @@ struct ggml_tensor * ggml_conv_step_ext(
 
     GGML_ASSERT(past->type == GGML_TYPE_F32 && cur->type == GGML_TYPE_F32 && w->type == GGML_TYPE_F32);
     GGML_ASSERT(n_conv >= 2 && ggml_is_contiguous(w));
-    GGML_ASSERT(past->ne[0] == n_conv - 1 && past->ne[1] == C && past->ne[2] == n_seqs && past->nb[0] == sizeof(float));
+    GGML_ASSERT(past->ne[0] == n_conv - 1 && past->ne[1] == C && past->ne[2] == n_seqs &&
+                past->nb[0] >= sizeof(float) && past->nb[0] % sizeof(float) == 0 &&
+                past->nb[1] % sizeof(float) == 0 && past->nb[2] % sizeof(float) == 0);
     GGML_ASSERT(cur->ne[0] == C && cur->nb[0] == sizeof(float) && cur->ne[3] == 1);
     GGML_ASSERT(n_tail >= n_conv - 1 && n_tail <= n_conv - 1 + T);
 
