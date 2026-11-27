@@ -4739,8 +4739,16 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_conv2d_dw_cwhn_f16_f32, "conv2d_dw_cwhn_f16_f32", conv2d_dw_cwhn_f16_f32_len, conv2d_dw_cwhn_f16_f32_data, "main", 3, sizeof(vk_op_conv2d_dw_push_constants), {512, 1, 1}, {}, 1);
 
     for (uint32_t use_push = 0; use_push < 2; ++use_push) {
-        for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
-            ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push], "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4, sizeof(vk_op_topk_moe_push_constants), {1, 1, 1}, {device->subgroup_size, 1u<<i, use_push}, 1, true, true, device->subgroup_size);
+        for (uint32_t has_bias = 0; has_bias < 2; ++has_bias) {
+            for (uint32_t small_k = 0; small_k < 2; ++small_k) {
+                for (uint32_t i = 0; i < num_topk_moe_pipelines; ++i) {
+                    ggml_vk_create_pipeline2(device, device->pipeline_topk_moe[i][use_push][has_bias][small_k],
+                        "topk_moe_f32_"+std::to_string(i), topk_moe_f32_len, topk_moe_f32_data, "main", 4,
+                        sizeof(vk_op_topk_moe_push_constants), {1, 1, 1},
+                        {device->subgroup_size, 1u<<i, use_push, has_bias, small_k},
+                        1, true, true, device->subgroup_size);
+                }
+            }
         }
     }
 
@@ -10739,7 +10747,7 @@ static vk_pipeline ggml_vk_op_get_pipeline(ggml_backend_vk_context * ctx, const 
             GGML_ASSERT(idx < num_topk_moe_pipelines);
             // use n_experts from push constant if it's not equal to the power of two spec constant
             bool use_push = dst->ne[0] != (1u << idx);
-            return ctx->device->pipeline_topk_moe[idx][use_push];
+            return ctx->device->pipeline_topk_moe[idx][use_push][0][0];
         }
 
         if (src0->type == GGML_TYPE_F32 && (src1 == nullptr || src1->type == GGML_TYPE_F32) && dst->type == GGML_TYPE_F32) {
@@ -13083,7 +13091,11 @@ void ggml_vk_topk_moe(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_cg
 
     GGML_ASSERT(ids->nb[1] / ggml_type_size(ids->type) == (size_t) n_experts);
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, nullptr, nullptr, nullptr, cgraph->nodes[node_idx], GGML_OP_SOFT_MAX);
+    const uint32_t idx = (uint32_t)ceilf(log2f(float(n_experts)));
+    GGML_ASSERT(idx < num_topk_moe_pipelines);
+    const uint32_t use_push = (n_experts != (int)(1u << idx)) ? 1u : 0u;
+    const uint32_t small_k  = ((uint32_t)n_expert_used <= ctx->device->subgroup_size) ? 1u : 0u;
+    vk_pipeline pipeline = ctx->device->pipeline_topk_moe[idx][use_push][has_bias ? 1u : 0u][small_k];
 
     ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
