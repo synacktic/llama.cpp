@@ -1,0 +1,233 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+
+layout(constant_id = 0) const uint BLOCK_SIZE = 256;
+
+layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (binding = 0) readonly buffer A  { float data_a[]; };
+layout (binding = 0) readonly buffer S  { uvec2 data_s[]; };
+layout (binding = 1) writeonly buffer D { int   data_d[]; };
+layout (binding = 1) writeonly buffer T { uvec2 data_t[]; };
+
+layout (push_constant) uniform parameter {
+    uint orig_ncols;
+    uint ncols_input;
+    uint ncols_output;
+    uint k;
+    uint nrows;
+    uint chunk_size;
+    uint first_pass;
+    uint last_pass;
+} p;
+
+// 2-pass threshold-filtered exact Top-K for 2 <= k <= 64 (BLOCK_SIZE = 256).
+// - Wave 0 seeds top-k immediately via a 256-element register/subgroupShuffleXor bitonic sort
+//   (only 6 cross-subgroup barriers on SIMD32 instead of 36-45 SLM barriers).
+// - Subsequent waves stream in 3-wave (768-element) batches using subgroupBallot + SLM atomicAdd
+//   (only 1 workgroup barrier per 768 elements; zero SLM traffic on waves with no hits).
+// - Strict total order (key DESC, idx ASC) matches CPU top_k tie-breaking deterministically.
+shared uint sh_idx[1024];
+shared uint sh_key[1024];
+shared uint sh_tmp_idx[512];
+shared uint sh_tmp_key[512];
+shared uint sh_cnt[3];
+shared uint sh_thresh_key;
+shared uint sh_thresh_idx;
+
+uint f2ui(float x) {
+    if (isnan(x)) {
+        x = uintBitsToFloat(0xFF800000u);
+    }
+    uint y = floatBitsToUint(x);
+    if ((y & 0x80000000u) != 0u) {
+        y ^= 0xFFFFFFFFu;
+    } else {
+        y |= 0x80000000u;
+    }
+    return y;
+}
+
+void sort_256(inout uint mk, inout uint mi, const uint tid) {
+    uint ping = 0u;
+    [[unroll]] for (uint size = 2u; size <= 256u; size <<= 1u) {
+        const bool want_desc = (tid & size) == 0u;
+        for (uint stride = size >> 1u; stride > 0u; stride >>= 1u) {
+            uint pk, pi;
+            if (stride < gl_SubgroupSize) {
+                pk = subgroupShuffleXor(mk, stride);
+                pi = subgroupShuffleXor(mi, stride);
+            } else {
+                const uint base = ping * 256u;
+                sh_tmp_key[base + tid] = mk;
+                sh_tmp_idx[base + tid] = mi;
+                barrier();
+                const uint partner = tid ^ stride;
+                pk = sh_tmp_key[base + partner];
+                pi = sh_tmp_idx[base + partner];
+                ping ^= 1u;
+            }
+            const bool is_first    = (tid & stride) == 0u;
+            const bool want_better = (want_desc == is_first);
+            const bool me_better   = (mk > pk) || (mk == pk && mi < pi);
+            if (want_better != me_better) {
+                mk = pk;
+                mi = pi;
+            }
+        }
+    }
+}
+
+void drain_staged(const uint cnt, const uint k, const uint tid) {
+    uint off = 0u;
+    while (off < cnt) {
+        const uint take = min(256u - k, cnt - off);
+        uint mk = 0u;
+        uint mi = 0xFFFFFFFFu;
+        if (tid < k) {
+            mk = sh_key[tid];
+            mi = sh_idx[tid];
+        } else if (tid < k + take) {
+            const uint src = k + off + (tid - k);
+            mk = sh_key[src];
+            mi = sh_idx[src];
+        }
+        sort_256(mk, mi, tid);
+        if (tid < k) {
+            sh_key[tid] = mk;
+            sh_idx[tid] = mi;
+        }
+        if (tid == k - 1u) {
+            sh_thresh_key = mk;
+            sh_thresh_idx = mi;
+        }
+        barrier();
+        off += take;
+    }
+}
+
+void topk_row(const uint row) {
+    const uint tid      = gl_LocalInvocationID.x;
+    const uint k        = p.k;
+    const uint wg_start = gl_WorkGroupID.x * p.chunk_size;
+    const uint wg_end   = min(wg_start + p.chunk_size, p.ncols_input);
+    const uint row_in_off = row * p.ncols_input;
+
+    // Wave 0: load up to 256 elements directly into registers and establish top-k + threshold.
+    uint mk = 0u;
+    uint mi = 0xFFFFFFFFu;
+    const uint pos0 = wg_start + tid;
+    if (pos0 < wg_end) {
+        if (p.first_pass != 0u) {
+            mi = pos0;
+            mk = f2ui(data_a[row_in_off + pos0]);
+        } else {
+            const uvec2 pr = data_s[row_in_off + pos0];
+            if (pr.x != 0xFFFFFFFFu) {
+                mi = pr.x;
+                mk = pr.y;
+            }
+        }
+    }
+
+    sort_256(mk, mi, tid);
+
+    if (tid < k) {
+        sh_key[tid] = mk;
+        sh_idx[tid] = mi;
+    }
+    if (tid == k - 1u) {
+        sh_thresh_key = mk;
+        sh_thresh_idx = mi;
+    }
+    if (tid < 3u) {
+        sh_cnt[tid] = 0u;
+    }
+    barrier();
+
+    uint thresh_key = sh_thresh_key;
+    uint thresh_idx = sh_thresh_idx;
+    uint buf_n      = 0u;
+    uint slot_idx   = 0u;
+
+    uint base = wg_start + 256u;
+    while (base < wg_end) {
+        // Process up to 3 waves (768 elements) per workgroup barrier.
+        // Guaranteed safe: before each batch buf_n <= 192, k <= 64, 64 + 192 + 768 = 1024.
+        for (uint w = 0u; w < 3u && base < wg_end; ++w, base += 256u) {
+            const uint pos = base + tid;
+            bool pass = false;
+            uint e_idx = 0xFFFFFFFFu;
+            uint e_key = 0u;
+
+            if (pos < wg_end) {
+                if (p.first_pass != 0u) {
+                    e_idx = pos;
+                    e_key = f2ui(data_a[row_in_off + pos]);
+                    pass  = (e_key > thresh_key) || (e_key == thresh_key && e_idx < thresh_idx);
+                } else {
+                    const uvec2 pr = data_s[row_in_off + pos];
+                    e_idx = pr.x;
+                    e_key = pr.y;
+                    pass  = (e_idx != 0xFFFFFFFFu) && ((e_key > thresh_key) || (e_key == thresh_key && e_idx < thresh_idx));
+                }
+            }
+
+            const uvec4 bal  = subgroupBallot(pass);
+            const uint  sg_c = subgroupBallotBitCount(bal);
+            if (sg_c > 0u) {
+                uint sg_off = 0u;
+                if (gl_SubgroupInvocationID == 0u) {
+                    sg_off = atomicAdd(sh_cnt[slot_idx], sg_c);
+                }
+                sg_off = subgroupBroadcastFirst(sg_off);
+                if (pass) {
+                    const uint dst_s = k + buf_n + sg_off + subgroupBallotExclusiveBitCount(bal);
+                    sh_idx[dst_s] = e_idx;
+                    sh_key[dst_s] = e_key;
+                }
+            }
+        }
+
+        barrier();
+        const uint added = sh_cnt[slot_idx];
+        const uint prev_slot = (slot_idx + 2u) % 3u;
+        if (tid == 0u) {
+            sh_cnt[prev_slot] = 0u;
+        }
+        slot_idx = (slot_idx + 1u) % 3u;
+        buf_n += added;
+
+        if (buf_n > 192u) {
+            drain_staged(buf_n, k, tid);
+            thresh_key = sh_thresh_key;
+            thresh_idx = sh_thresh_idx;
+            buf_n = 0u;
+        }
+    }
+
+    if (buf_n > 0u) {
+        drain_staged(buf_n, k, tid);
+    }
+
+    if (tid < k) {
+        if (p.last_pass != 0u) {
+            data_d[row * k + tid] = int(sh_idx[tid]);
+        } else {
+            const uint out_col = gl_WorkGroupID.x * k + tid;
+            if (out_col < p.ncols_output) {
+                data_t[row * p.ncols_output + out_col] = uvec2(sh_idx[tid], sh_key[tid]);
+            }
+        }
+    }
+}
+
+void main() {
+    for (uint row = gl_WorkGroupID.y; row < p.nrows; row += gl_NumWorkGroups.y) {
+        topk_row(row);
+    }
+}

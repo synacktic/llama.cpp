@@ -676,6 +676,17 @@ struct vk_op_topk_push_constants {
     uint32_t last_pass;
 };
 
+struct vk_op_topk_fast_push_constants {
+    uint32_t orig_ncols;
+    uint32_t ncols_input;
+    uint32_t ncols_output;
+    uint32_t k;
+    uint32_t nrows;
+    uint32_t chunk_size;
+    uint32_t first_pass;
+    uint32_t last_pass;
+};
+
 struct vk_op_topk_radix_push_constants {
     uint32_t ncols;
     uint32_t k;

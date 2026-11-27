@@ -4194,6 +4194,18 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
     }
 
+    if (device->subgroup_basic && device->subgroup_ballot && device->subgroup_arithmetic &&
+        device->subgroup_require_full_support &&
+        device->subgroup_shuffle &&
+        device->subgroup_size >= 8u &&
+        device->properties.limits.maxComputeWorkGroupInvocations >= 256u &&
+        device->properties.limits.maxComputeWorkGroupSize[0] >= 256u &&
+        device->properties.limits.maxComputeSharedMemorySize >= 12544u) {
+        ggml_vk_create_pipeline2(device, device->pipeline_topk_fast_f32, "topk_fast_f32",
+            topk_fast_f32_len, topk_fast_f32_data, "main", 2,
+            sizeof(vk_op_topk_fast_push_constants), {1, 1, 1}, {256u}, 1, true, true, device->subgroup_size);
+    }
+
     // large-k fallback: one workgroup per row, radix-select instead of a full sort. The QSA
     // variant (spec constant 1) additionally gathers the qwen4 indexer input on the fly.
     {
@@ -13276,6 +13288,78 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
     uint32_t ncols = src0->ne[0];
     uint32_t nrows = ggml_nrows(src0);
     uint32_t k = dst->ne[0];
+
+    static const bool disable_topk_fast = getenv("GGML_VK_DISABLE_TOPK_FAST") != nullptr && atoi(getenv("GGML_VK_DISABLE_TOPK_FAST")) != 0;
+    if (!disable_topk_fast && ctx->device->pipeline_topk_fast_f32 != nullptr && k >= 2u && k <= 64u && ncols >= 2048u) {
+        vk_pipeline pipeline = ctx->device->pipeline_topk_fast_f32;
+        if (ctx->prealloc_x_need_sync) {
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+
+        const uint32_t rows_y = std::min(nrows, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
+        uint32_t num_elements = ncols;
+        bool first_pass = true;
+        uint32_t dbl_buf_index = 0;
+        size_t dbl_buf_size = 0;
+
+        while (true) {
+            // Single-pass when small enough; otherwise split across ~64 WGs for nrows=1 (fewer per row for batched rows).
+            const bool want_last = first_pass
+                ? (num_elements <= 4096u)
+                : (num_elements <= 16384u);
+            uint32_t chunk_size = num_elements;
+            if (!want_last) {
+                const uint32_t target_wgs = nrows >= 16u ? 8u : (nrows >= 4u ? 24u : 64u);
+                uint32_t cs = std::max(CEIL_DIV(num_elements, target_wgs), 2048u);
+                chunk_size = ROUNDUP_POW2(cs, 1024u);
+                if (chunk_size >= num_elements) {
+                    chunk_size = num_elements;
+                }
+            }
+            const uint32_t n_wg = CEIL_DIV(num_elements, chunk_size);
+            const bool is_last = want_last || (n_wg == 1u);
+            const uint32_t num_dst_elements = is_last ? k : n_wg * k;
+
+            if (first_pass && !is_last) {
+                dbl_buf_size = (size_t) num_dst_elements * nrows * 2 * sizeof(uint32_t);
+                dbl_buf_size = ROUNDUP_POW2(dbl_buf_size, ctx->device->properties.limits.minStorageBufferOffsetAlignment);
+                const size_t x_sz = dbl_buf_size * 2;
+                if (x_sz > ctx->device->properties.limits.maxStorageBufferRange) {
+                    // Fall through to default path for gigantic multi-row scratch
+                    break;
+                }
+                if (ctx->prealloc_size_x < x_sz) {
+                    ctx->prealloc_size_x = x_sz;
+                    ggml_vk_preallocate_buffers(ctx, subctx);
+                }
+            }
+
+            vk_subbuffer src_buf = first_pass
+                ? ggml_vk_tensor_subbuffer(ctx, src0)
+                : vk_subbuffer{ ctx->prealloc_x, dbl_buf_index * dbl_buf_size, dbl_buf_size };
+            vk_subbuffer dst_buf = is_last
+                ? ggml_vk_tensor_subbuffer(ctx, dst)
+                : vk_subbuffer{ ctx->prealloc_x, (dbl_buf_index ^ 1u) * dbl_buf_size, dbl_buf_size };
+
+            const vk_op_topk_fast_push_constants pc {
+                ncols, num_elements, num_dst_elements, k, nrows, chunk_size,
+                first_pass ? 1u : 0u, is_last ? 1u : 0u
+            };
+            ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+            ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src_buf, dst_buf }, pc, { n_wg, rows_y, 1u });
+
+            if (is_last) {
+                if (!first_pass) {
+                    ctx->prealloc_x_need_sync = true;
+                }
+                return;
+            }
+            num_elements = num_dst_elements;
+            dbl_buf_index ^= 1u;
+            first_pass = false;
+            ggml_vk_sync_buffers(ctx, subctx);
+        }
+    }
 
     // tournament path is faster where it fits; use radix-select only past its k limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
