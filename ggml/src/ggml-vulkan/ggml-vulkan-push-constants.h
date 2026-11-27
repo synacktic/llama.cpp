@@ -120,7 +120,7 @@ struct vk_flash_attn_push_constants {
     uint32_t ne3;
 
     uint32_t neq2;
-    uint32_t neq3;
+    uint32_t n_bias_bins;
     uint32_t nek2;
     uint32_t nek3;
     uint32_t nev2;
@@ -167,6 +167,7 @@ struct vk_fadq_push_constants {
     uint32_t k_num;
     uint32_t ne3;
     float scale;
+    uint32_t n_bias_bins;
 };
 static_assert(sizeof(vk_fadq_push_constants) <= 128, "sizeof(vk_fadq_push_constants) must be <= 128");
 
@@ -194,6 +195,7 @@ struct vk_xe_fa_push_constants {
     uint32_t nb3;
     uint32_t flag;
     float scale;
+    uint32_t n_bias_bins;
 };
 
 struct vk_op_push_constants {

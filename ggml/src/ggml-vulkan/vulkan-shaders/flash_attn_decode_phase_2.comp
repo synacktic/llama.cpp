@@ -47,6 +47,7 @@ layout (push_constant) uniform parameter
     uint nb3;
     uint flag;
     float scale;
+    uint n_bias_bins;
 } p;
 
 layout (constant_id = 0) const uint WorkGroupSize = 256;

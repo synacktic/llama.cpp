@@ -9415,7 +9415,7 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
 
         // sinks - apply only on the first kv-chunk
         if (sinks && ic_start == 0) {
-            const float s = ((float *)((char *) sinks->data))[h];
+            const float s = ((float *)((char *) sinks->data))[sinks->ne[1] > 1 ? (iq3 * neq1 + iq1) * neq2 + h : h];
 
             float ms = 1.0f;
             float vs = 1.0f;
@@ -9726,9 +9726,8 @@ static void ggml_compute_forward_flash_attn_ext_tiled(
 
         // sinks (apply only to valid rows in the tile)
         if (sinks) {
-            const float s = ((float *)((char *) sinks->data))[h];
-
             for (int tq = 0; tq < tile_rows; tq++) {
+                const float s = ((float *)((char *) sinks->data))[sinks->ne[1] > 1 ? (iq3 * neq1 + iq1 + tq) * neq2 + h : h];
                 float ms = 1.0f;
                 float vs = 1.0f;
 

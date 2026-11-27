@@ -557,8 +557,19 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
         ggml_tensor * sinks = Sraw ? Sraw : build_lora_mm(layer.attn_sink_proj, inputs[0]);
 
+        static const bool use_rel_mask = getenv("LLAMA_INK_USE_REL_MASK") != nullptr && atoi(getenv("LLAMA_INK_USE_REL_MASK")) != 0;
         ggml_tensor * rel_bias = folded() ? layer.attn_rel_bias : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
-        if (n_tokens == 1) {
+        const float kq_scale = hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head);
+        if (cparams.flash_attn && !use_rel_mask) {
+            ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur); // [n_bins, n_head, n_tokens]
+            ggml_tensor * sinks_arg = n_tokens == 1
+                ? ggml_reshape_1d(ctx0, sinks, n_head)
+                : ggml_reshape_2d(ctx0, sinks, n_head, n_tokens);
+            cur = build_attn(inp,
+                    nullptr, nullptr, nullptr,
+                    Qcur, Kcur, Vcur, table, sinks_arg,
+                    kq_scale, il, false);
+        } else if (n_tokens == 1) {
             // one token: its sink logit is per head, so it goes to the attention as the sink (exp(s)/(exp(t) + sum exp(s)))
             // instead of being subtracted from the table; the bias plus the mask is built in the head-major gather
             // layout and transposed once by the F16 cast: gather -> add -> cast instead of sub -> gather -> cont -> add -> cast
@@ -573,7 +584,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             cur = build_attn(inp,
                     nullptr, nullptr, nullptr,
                     Qcur, Kcur, Vcur, kq_mask, ggml_reshape_1d(ctx0, sinks, n_head),
-                    hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head), il, true);
+                    kq_scale, il, true);
         } else if (n_stream == 1) {
             // a batch: the bias of every token gathered, its sink subtracted and the mask added in one op, written in
             // the attention's mask type (was get_rows -> cont -> add -> cast over [n_kv, n_tokens, n_head] in f32)
@@ -586,7 +597,6 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
             if (!zero) {
                 zero = ggml_fill(ctx0, ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_head), 0.0f);
             }
-            const float kq_scale = hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head);
 
             // the per-head mask is n_kv x T x n_head: past ~3 GB (a 1024-token ubatch beyond ~65K of context) it no longer
             // fits one GPU buffer and the op falls back to the CPU, so the queries go through the attention in chunks

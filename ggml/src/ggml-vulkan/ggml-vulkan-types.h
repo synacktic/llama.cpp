@@ -467,10 +467,11 @@ struct vk_xe_fa_pipeline_state {
     bool multi_head_mask;
     bool k_q8 = false; // decode: q8_0 K read directly (byte strides)
     bool v_q8 = false; // decode: q8_0 V read directly (byte strides)
+    bool indexed_bias = false; // prefill: native indexed relative-position bias
 
     bool operator<(const vk_xe_fa_pipeline_state &b) const {
-        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, k_q8, v_q8) <
-               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.k_q8, b.v_q8);
+        return std::tie(HSK, HSV, qk_ratio, pv_ratio, decode_n, unaligned_seq_len, unaligned_q, partial_row_mask, multi_head_mask, k_q8, v_q8, indexed_bias) <
+               std::tie(b.HSK, b.HSV, b.qk_ratio, b.pv_ratio, b.decode_n, b.unaligned_seq_len, b.unaligned_q, b.partial_row_mask, b.multi_head_mask, b.k_q8, b.v_q8, b.indexed_bias);
     }
 };
 
@@ -479,9 +480,10 @@ struct vk_fadq_pipeline_state {
     uint32_t D, G, T;
     ggml_type kt, vt;
     uint32_t tile, nsg, rs, rg;
+    bool has_bias = false;
 
     bool operator<(const vk_fadq_pipeline_state &b) const {
-        return std::tie(D, G, T, kt, vt, tile, nsg, rs, rg) < std::tie(b.D, b.G, b.T, b.kt, b.vt, b.tile, b.nsg, b.rs, b.rg);
+        return std::tie(D, G, T, kt, vt, tile, nsg, rs, rg, has_bias) < std::tie(b.D, b.G, b.T, b.kt, b.vt, b.tile, b.nsg, b.rs, b.rg, b.has_bias);
     }
 };
 

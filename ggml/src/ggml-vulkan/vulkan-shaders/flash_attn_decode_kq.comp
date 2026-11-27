@@ -14,6 +14,8 @@
 #extension GL_KHR_shader_subgroup_basic : enable
 #extension GL_KHR_shader_subgroup_arithmetic : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_shader_subgroup_vote : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,6 +27,7 @@ layout (constant_id = 4) const uint RS = 3;     // query rows per subgroup
 layout (constant_id = 5) const uint RG = 1;     // row groups: subgroup sg takes rows [(sg % RG) * RS, + RS) of the G*T
 layout (constant_id = 6) const uint PS = 4;     // subgroups walking the positions for one row group (NSG / RG): a plain spec
                                                 // constant, a derived one (NSG / RG) left loops rolled in ANV (q8_0 2.9 -> 3.8 ms)
+layout (constant_id = 7) const uint HAS_BIAS = 0;
 
 #ifndef TILE
 #define TILE 16                     // positions per subgroup step: 16 or 8
@@ -41,6 +44,8 @@ layout (binding = 1) readonly buffer K {uint data_k[];};
 layout (binding = 2) readonly buffer V {uint data_v[];};
 layout (binding = 3) readonly buffer M {float16_t data_m[];};
 layout (binding = 4) writeonly buffer O {float data_o[];};
+layout (binding = 5) readonly buffer BT {float data_bt[];};
+layout (binding = 6) readonly buffer BI {int data_bi[];};
 
 layout (push_constant) uniform parameter {
     uint KV;
@@ -56,6 +61,7 @@ layout (push_constant) uniform parameter {
     uint k_num;
     uint ne3;
     float scale;
+    uint n_bias_bins;
 } p;
 
 // the dimension of element j (0..7) of chunk c in the type's natural order
@@ -136,9 +142,9 @@ DEFINE_LOAD(load_v, data_v, false, false, true)
 DEFINE_LOAD(load_v, data_v, true, false, false)
 #endif
 
-shared float sh_m[NSG * RS];
-shared float sh_l[NSG * RS];
-shared float sh_o[NSG * RS * D];
+shared float sh_m[PS > 1 ? NSG * RS : 1];
+shared float sh_l[PS > 1 ? NSG * RS : 1];
+shared float sh_o[PS > 1 ? NSG * RS * D : 1];
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -147,7 +153,8 @@ void main() {
     const uint ps = sg / RG;
     const uint kvh = gl_WorkGroupID.x;
     const uint split = gl_WorkGroupID.y;
-    const uint iq3 = gl_WorkGroupID.z;
+    const uint iq3 = gl_WorkGroupID.z % p.ne3;
+    const uint t_base = (gl_WorkGroupID.z / p.ne3) * T;
     const uint ik3 = iq3 / p.q3_per_k3;
     const float NEG_BIG = uintBitsToFloat(0xFEFFFFFF);  // -FLT_MAX/2: exp(-inf - NEG_BIG) = 0, never NaN
 
@@ -156,7 +163,7 @@ void main() {
     uint moff[RS];
     [[unroll]] for (uint i = 0; i < RS; ++i) {
         const uint r = min(rg * RS + i, R - 1);
-        const uint t = min(r / G, p.n_tok - 1);
+        const uint t = min(t_base + r / G, p.n_tok - 1);
         const uint h = kvh * G + r % G;
         const uint qb = t * p.nbq1 + h * p.nbq2 + iq3 * p.nbq3;
         [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
@@ -168,11 +175,32 @@ void main() {
     }
     // NB: a separate loop: computing moff inside the Q loop above left that loop rolled in ANV (dynamically indexed
     // q registers: q8_0 128K pass 2.9 -> 3.7 ms)
-    [[unroll]] for (uint i = 0; i < RS; ++i) {
-        const uint r = min(rg * RS + i, R - 1);
-        const uint t = min(r / G, p.n_tok - 1);
-        const uint h = kvh * G + r % G;
-        moff[i] = (iq3 % p.nem3) * p.nbm3 + (h % p.nem2) * p.nbm2 + min(t, p.nem1 - 1) * p.nbm1;
+    uint m0_off = 0u;
+    uint bi0_off = 0u;
+    uint bi_off[RS];
+    uint bt_off[RS];
+    if (HAS_BIAS != 0 && T == 1) {
+        const uint t0_tok = min(t_base, p.n_tok - 1);
+        const uint tok0 = iq3 * p.n_tok + t0_tok;
+        m0_off = (iq3 % p.nem3) * p.nbm3 + min(t0_tok, p.nem1 - 1) * p.nbm1;
+        bi0_off = tok0 * p.KV;
+        const uint bt_base = (tok0 * p.n_head + kvh * G) * p.n_bias_bins;
+        [[unroll]] for (uint i = 0; i < RS; ++i) {
+            const uint r = min(rg * RS + i, R - 1);
+            bt_off[i] = bt_base + (r % G) * p.n_bias_bins;
+        }
+    } else {
+        [[unroll]] for (uint i = 0; i < RS; ++i) {
+            const uint r = min(rg * RS + i, R - 1);
+            const uint t = min(t_base + r / G, p.n_tok - 1);
+            const uint h = kvh * G + r % G;
+            moff[i] = (iq3 % p.nem3) * p.nbm3 + (h % p.nem2) * p.nbm2 + min(t, p.nem1 - 1) * p.nbm1;
+            if (HAS_BIAS != 0) {
+                const uint tok = iq3 * p.n_tok + t;
+                bi_off[i] = tok * p.KV;
+                bt_off[i] = (tok * p.n_head + h) * p.n_bias_bins;
+            }
+        }
     }
 
     float m[RS], l[RS];
@@ -192,7 +220,26 @@ void main() {
     const uint kbase = ik3 * p.nbk3 + kvh * p.nbk2;
     const uint vbase = ik3 * p.nbv3 + kvh * p.nbv2;
 
+    uint last_b = 0xFFFFFFFFu;
+    float last_bv[RS];
+    if (HAS_BIAS != 0 && T == 1) {
+        [[unroll]] for (uint i = 0; i < RS; ++i) {
+            last_bv[i] = 0.0;
+        }
+    }
+
     for (uint t0 = s0 + ps * TILE; t0 < s1; t0 += PS * TILE) {
+        const uint mypos = t0 + lane / LPP;
+        const bool valid = mypos < s1;
+        const uint pos_clamped = min(mypos, p.KV - 1);
+        float m_single = uintBitsToFloat(0xFF800000);
+        uint b_single = 0u;
+        if (HAS_BIAS != 0 && T == 1 && valid) {
+            // Prefetch mask and bias-index before Q.K so their latency overlaps K loads + FMAs + reduction.
+            m_single = float(data_m[m0_off + pos_clamped]);
+            b_single = uint(data_bi[bi0_off + pos_clamped]);
+        }
+
         // Q.K partial dots of this lane's dimensions
         float part[TILE][RS];
         [[unroll]] for (uint j = 0; j < TILE; ++j) {
@@ -237,11 +284,40 @@ void main() {
             s[i] = v[0];
         }
 
-        const uint mypos = t0 + lane / LPP;
-        const bool valid = mypos < s1;
+        float bv[RS];
+        if (HAS_BIAS != 0 && T == 1) {
+            if (subgroupAll(!valid || b_single == last_b)) {
+                [[unroll]] for (uint i = 0; i < RS; ++i) {
+                    bv[i] = last_bv[i];
+                }
+            } else if (subgroupAll(!valid || b_single == subgroupBroadcastFirst(b_single))) {
+                const uint b0 = subgroupBroadcastFirst(b_single);
+                last_b = b0;
+                [[unroll]] for (uint i = 0; i < RS; ++i) {
+                    const float v = data_bt[bt_off[i] + b0];
+                    last_bv[i] = v;
+                    bv[i] = v;
+                }
+            } else {
+                [[unroll]] for (uint i = 0; i < RS; ++i) {
+                    bv[i] = valid ? data_bt[bt_off[i] + b_single] : 0.0;
+                }
+            }
+        }
+
         float pr[RS];
         [[unroll]] for (uint i = 0; i < RS; ++i) {
-            const float sv = valid ? s[i] + float(data_m[moff[i] + min(mypos, p.KV - 1)]) : uintBitsToFloat(0xFF800000);
+            float mv;
+            if (HAS_BIAS != 0 && T == 1) {
+                mv = m_single + bv[i];
+            } else {
+                mv = valid ? float(data_m[moff[i] + pos_clamped]) : uintBitsToFloat(0xFF800000);
+                if (HAS_BIAS != 0 && valid) {
+                    const uint b = uint(data_bi[bi_off[i] + pos_clamped]);
+                    mv += data_bt[bt_off[i] + b];
+                }
+            }
+            const float sv = valid ? (s[i] + mv) : uintBitsToFloat(0xFF800000);
             const float mnew = max(m[i], subgroupMax(sv));
             const float corr = exp(m[i] - mnew);
             pr[i] = exp(sv - mnew);
@@ -275,6 +351,34 @@ void main() {
         }
     }
 
+    // when PS == 1 each subgroup owns its rows' full split, so write directly without shmem staging
+    if (PS == 1) {
+        [[unroll]] for (uint i = 0; i < RS; ++i) {
+            const uint r = rg * RS + i;
+            if (r < R) {
+                const uint t = t_base + r / G;
+                if (t < p.n_tok) {
+                    const uint h = kvh * G + r % G;
+                    const float ls = subgroupAdd(l[i]);
+                    const uint row = split + p.k_num * (t + p.n_tok * iq3);
+                    const uint obase = D * p.n_head * row + D * h;
+                    [[unroll]] for (uint ch = 0; ch < NCH; ++ch) {
+                        const uint c = lane + 16 * ch;
+                        [[unroll]] for (uint e = 0; e < 8; ++e) {
+                            data_o[obase + VDIM(c, e)] = o[i][ch][e];
+                        }
+                    }
+                    if (lane == 0) {
+                        const uint lm = D * p.n_head * p.n_tok * p.ne3 * p.k_num + p.n_head * 2 * row + h;
+                        data_o[lm] = ls;
+                        data_o[lm + p.n_head] = m[i];
+                    }
+                }
+            }
+        }
+        return;
+    }
+
     // combine the position subgroups of each row group, write this split's partials
     [[unroll]] for (uint i = 0; i < RS; ++i) {
         const float ls = subgroupAdd(l[i]);
@@ -295,7 +399,7 @@ void main() {
     for (uint idx = tid; idx < R * D; idx += WG) {
         const uint r = idx / D;
         const uint d = idx % D;
-        const uint t = r / G;
+        const uint t = t_base + r / G;
         if (t >= p.n_tok) {
             continue;
         }

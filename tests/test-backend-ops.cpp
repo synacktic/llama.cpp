@@ -10666,11 +10666,13 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
     const ggml_type type_KV;
     const float logit_softcap;
     const bool mask_row;    // query 0 of each stream sees no key
+    const bool sinks_per_tok;
 
     std::vector<int32_t> rows;
 
     std::string vars() override {
-        return VARS_TO_STR12(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row);
+        return VARS_TO_STR12(hs, nh, gqa, kv, nb, n_stream, n_bins, kv_rows, sinks, type_KV, logit_softcap, mask_row) +
+               (sinks_per_tok ? ",sinks_per_tok=1" : "");
     }
 
     double max_nmse_err() override {
@@ -10679,9 +10681,9 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
 
     test_flash_attn_ext_indexed_bias(int64_t hs = 128, int64_t nh = 2, int64_t gqa = 3, int64_t kv = 768, int64_t nb = 7, int64_t n_stream = 2,
                                      int64_t n_bins = 17, bool kv_rows = false, bool sinks = true, ggml_type type_KV = GGML_TYPE_F16,
-                                     float logit_softcap = 0.0f, bool mask_row = false)
+                                     float logit_softcap = 0.0f, bool mask_row = false, bool sinks_per_tok = false)
         : hs(hs), nh(nh), gqa(gqa), kv(kv), nb(nb), n_stream(n_stream), n_bins(n_bins), kv_rows(kv_rows), sinks(sinks), type_KV(type_KV),
-          logit_softcap(logit_softcap), mask_row(mask_row) {}
+          logit_softcap(logit_softcap), mask_row(mask_row), sinks_per_tok(sinks_per_tok) {}
 
     ggml_tensor * build_graph(ggml_context * ctx) override {
         ggml_tensor * q = ggml_new_tensor_4d(ctx, GGML_TYPE_F32, hs, nb, nh*gqa, n_stream);
@@ -10709,7 +10711,9 @@ struct test_flash_attn_ext_indexed_bias : public test_case {
 
         ggml_tensor * out = ggml_flash_attn_ext_rows(ctx, q, k, v, m, r, 1.0f/sqrtf(hs), 0.0f, logit_softcap);
         if (sinks) {
-            ggml_tensor * s = ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
+            ggml_tensor * s = sinks_per_tok
+                ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, nh*gqa, nb*n_stream)
+                : ggml_new_tensor_1d(ctx, GGML_TYPE_F32, nh*gqa);
             ggml_set_name(s, "s");
             ggml_flash_attn_ext_add_sinks(out, s);
         }
@@ -15141,6 +15145,17 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, kv_rows, true,  GGML_TYPE_F16, 10.0f));
             test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, kv_rows, false, GGML_TYPE_F16, 0.0f, true));
         }
+    }
+    // per-token sinks + tiled fadq multi-row verify (nb=16, 25, 32, 65; D=128 & D=256; f16/q8_0/q4_0)
+    for (int64_t nb : {7, 25, 65}) {
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 2, 17, false, true, GGML_TYPE_F16,  0.0f, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 1, 17, false, true, GGML_TYPE_Q8_0, 0.0f, false, true));
+        test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, nb, 1, 17, false, true, GGML_TYPE_Q4_0, 0.0f, false, true));
+    }
+    test_cases.emplace_back(new test_flash_attn_ext_indexed_bias(128, 2, 3, 768, 7, 2, 17, false, true, GGML_TYPE_F16, 10.0f, false, true));
+    for (int64_t nb : {1, 4, 8, 13, 16, 32, 48}) {
+        test_cases.emplace_back(new test_flash_attn_ext(256, 256, 2, {8, 1}, 1024, nb, true, false, 0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false));
+        test_cases.emplace_back(new test_flash_attn_ext(128, 128, 8, {3, 1}, 1024, nb, true, true,  0, 0, GGML_PREC_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, {0, 2, 1, 3}, false, false));
     }
 
     // sparse mask with large batch size

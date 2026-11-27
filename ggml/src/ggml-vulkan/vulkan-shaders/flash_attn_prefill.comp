@@ -9,6 +9,7 @@
 #extension GL_EXT_shared_memory_block : enable
 #extension GL_KHR_shader_subgroup_shuffle : enable
 #extension GL_KHR_shader_subgroup_shuffle_relative : enable
+#extension GL_KHR_shader_subgroup_vote : enable
 
 layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
@@ -24,6 +25,10 @@ layout (binding = 3) readonly buffer MV2 {f16vec2 data_mv2[];};
 layout (binding = 3) readonly buffer MV4 {f16vec4 data_mv4[];};
 layout (binding = 4) readonly buffer S {float data_s[];};
 layout (binding = 5) buffer OV4 {vec4 data_ov4[];};
+layout (binding = 6) readonly buffer BT {float data_bt[];};
+layout (binding = 6) readonly buffer BTV4 {vec4 data_btv4[];};
+layout (binding = 7) readonly buffer BI {int data_bi[];};
+layout (binding = 7) readonly buffer BIV4 {ivec4 data_biv4[];};
 
 layout (push_constant) uniform parameter
 {
@@ -50,6 +55,7 @@ layout (push_constant) uniform parameter
     uint nb3;
     uint flag;
     float scale;
+    uint n_bias_bins;
 } p;
 
 layout (constant_id = 0) const uint WorkGroupSize = 256;
@@ -72,11 +78,14 @@ layout (constant_id = 14) const uint gqa_fold = 1;
 #define UNALIGNED_Q_STRIDE_BIT (1 << 1)
 #define PARTIAL_ROW_MASK_BIT (1 << 2)
 #define INTEL_GPU_BIT (1 << 3)
+#define INDEXED_BIAS_BIT (1 << 4)
 #define SINK_ENABLE_BIT (1 << 16)
+#define SINK_PER_TOK_BIT (1 << 17)
 
 const bool aligned_q_stride = (Flags & UNALIGNED_Q_STRIDE_BIT) == 0;
 const bool seq_boundary_check = (Flags & UNALIGNED_SEQ_LEN_BIT) != 0;
 const bool partial_row_mask = (Flags & PARTIAL_ROW_MASK_BIT) != 0;
+const bool indexed_bias = (Flags & INDEXED_BIAS_BIT) != 0;
 const uint TK = 16;
 const uint sg_count = WorkGroupSize / SubGroupSize;
 const uint matp_count = step_p / TM;
@@ -151,6 +160,10 @@ shared shf16v4_alias {
 shared shf16m2x4_alias {
     f16mat2x4 M2x4sh[shmem_size / 16];
 } F16M2x4Poolsh;
+
+shared shi32v4_alias {
+    ivec4 I32V4sh[shmem_size / 16];
+} I32V4Poolsh;
 
 void main() {
     const uint lane = gl_SubgroupInvocationID;
@@ -229,6 +242,20 @@ void main() {
         }
     }
     const bool mask_row_valid = !partial_row_mask || mask_in_boundary;
+    uint bidx_offset = 0;
+    uint bias_tbl_base = 0;
+    uint total_bt_elems = 0;
+    if (indexed_bias) {
+        const uint q_row_clamped = min(out_r * folded_row_wg + sg_o_r_row * TN + lane_c, p.neq1 - 1);
+        const uint tok_idx = batch_idx * p.neq1 + q_row_clamped;
+        const uint head_q = head_q_idx * gqa_fold + sg_o_r_h;
+        bias_tbl_base = (tok_idx * p.neq2 + head_q) * p.n_bias_bins;
+        total_bt_elems = p.neq1 * p.neq2 * p.neq3 * p.n_bias_bins;
+        bidx_offset = tok_idx * p.nek1 + lane_r * softmax_loops;
+        if (!seq_boundary_check) {
+            bidx_offset /= 4;
+        }
+    }
     const uint o_offset = (batch_idx * p.nb3 + out_r * folded_row_wg * o_dim + (head_q_idx * gqa_fold + sg_o_r_h) * HSV +
                            sg_o_r_row * TN * o_dim + sg_o_c * Bc + lane_c * o_dim) / 4 + lane_r;
     const uint vsh_offset = sg_v_c * TK * HSV + sg_v_r * TM * TK + vsh_base;
@@ -238,7 +265,6 @@ void main() {
     const uint psh_store_offset = (psh_base + sg * TN * step_p + lane_c * step_p) * 2 + lane_r * softmax_loops;
     const float NEG_FLT_MAX_OVER_2 = uintBitsToFloat(0xFEFFFFFF);
     const float16_t NEG_F16_MAX_OVER_2 = float16_t(NEG_FLT_MAX_OVER_2);
-    const float sink = ((p.flag & SINK_ENABLE_BIT) != 0) ? data_s[head_q_idx * gqa_fold + sg_o_r_h] : 0.0f;
     coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> QMat[matq_count];
     uint ksh_offset[k_loops];
     bool mask_load_k[k_loops];
@@ -346,6 +372,8 @@ void main() {
     float Mf = NEG_FLT_MAX_OVER_2;
     float eMf = 0.0f;
     float Lf = 0;
+    int last_bin = -1;
+    float last_bias = 0.0f;
     for (uint loop = 0; loop < loop_count; ++loop) {
         if (k_in_shmem) {
             if (k_boundary_check) {
@@ -506,9 +534,18 @@ void main() {
                 Pf[idx] = F32Poolsh.F32sh[psh_load_offset + idx];
             }
 
+            bool all_masked = false;
             if (mask_in_shmem) {
+                float m_hi = NEG_FLT_MAX_OVER_2;
                 [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
-                    Pf[idx] += float(F16Poolsh.F16sh[msh_load_offset + idx]);
+                    const float mv = float(F16Poolsh.F16sh[msh_load_offset + idx]);
+                    Pf[idx] += mv;
+                    if (indexed_bias) {
+                        m_hi = max(m_hi, mv);
+                    }
+                }
+                if (indexed_bias) {
+                    all_masked = subgroupAll(m_hi < -65504.0f);
                 }
             } else {
                 if (seq_boundary_check) {
@@ -521,14 +558,95 @@ void main() {
                     }
                     m_offset += step_p;
                 } else {
+                    f16vec4 m_hi4 = f16vec4(NEG_F16_MAX_OVER_2);
                     [[unroll]] for (uint idx = 0; idx < softmax_loops / 4; ++idx) {
                         f16vec4 mv4_temp = mask_row_valid ? data_mv4[m_offset + idx] : f16vec4(0.0f, 0.0f, 0.0f, 0.0f);
+                        if (indexed_bias) {
+                            m_hi4 = max(m_hi4, mv4_temp);
+                        }
                         float mask_f_temp[4] = float[4](float(mv4_temp.x), float(mv4_temp.y), float(mv4_temp.z), float(mv4_temp.w));
                         [[unroll]] for (uint vec_idx = 0; vec_idx < 4; ++vec_idx) {
                             Pf[4 * idx + vec_idx] += mask_f_temp[vec_idx];
                         }
                     }
+                    if (indexed_bias) {
+                        const float16_t m_hi = max(max(m_hi4.x, m_hi4.y), max(m_hi4.z, m_hi4.w));
+                        all_masked = subgroupAll(m_hi < float16_t(-65504.0));
+                    }
                     m_offset += step_p / 4;
+                }
+            }
+
+            if (indexed_bias) {
+                if (seq_boundary_check) {
+                    [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
+                        if (loop * step_p + idx + lane_r * softmax_loops < p.nek1) {
+                            const int b = data_bi[bidx_offset + idx];
+                            Pf[idx] += data_bt[bias_tbl_base + uint(b)];
+                        }
+                    }
+                    bidx_offset += step_p;
+                } else {
+                    if (!all_masked) {
+                        // Burst-load all bin indices for this tile without branches so ANV pipelines all ivec4 loads,
+                        // spilling to this lane's dead P-shmem slice (zero extra GRFs) for the general gather fallback.
+                        int b_first = 0;
+                        bool tile_same = true;
+                        bool tile_desc = true;
+                        const uint bish_base = psh_load_offset / 4u;
+                        [[unroll]] for (uint idx = 0; idx < softmax_loops / 4; ++idx) {
+                            const ivec4 bi4 = data_biv4[bidx_offset + idx];
+                            if (idx == 0) {
+                                b_first = bi4.x;
+                            }
+                            tile_same = tile_same && (bi4 == ivec4(b_first));
+                            const int exp_b = b_first - int(4u * idx);
+                            tile_desc = tile_desc && (bi4 == ivec4(exp_b, exp_b - 1, exp_b - 2, exp_b - 3));
+                            I32V4Poolsh.I32V4sh[bish_base + idx] = bi4;
+                        }
+                        if (subgroupAll(tile_same)) {
+                            if (b_first != last_bin) {
+                                last_bin = b_first;
+                                last_bias = data_bt[bias_tbl_base + uint(last_bin)];
+                            }
+                            if (subgroupAny(last_bias != 0.0f)) {
+                                [[unroll]] for (uint idx = 0; idx < softmax_loops; ++idx) {
+                                    Pf[idx] += last_bias;
+                                }
+                            }
+                        } else {
+                            const uint lo = bias_tbl_base + uint(b_first - int(softmax_loops - 1u));
+                            const uint rem = lo & 3u;
+                            const uint base4 = lo >> 2u;
+                            const bool desc_v4_ok = tile_desc && ((rem == 0u) || ((base4 + softmax_loops / 4u) * 4u + 3u < total_bt_elems));
+                            if (subgroupAll(desc_v4_ok)) {
+                                vec4 v_cur = data_btv4[base4];
+                                [[unroll]] for (uint k = 0; k < softmax_loops / 4u; ++k) {
+                                    const bool need_nxt = (rem != 0u) || (k + 1u < softmax_loops / 4u);
+                                    const vec4 v_nxt = need_nxt ? data_btv4[base4 + k + 1u] : v_cur;
+                                    const vec4 b4 = (rem == 0u) ? v_cur
+                                                  : (rem == 1u) ? vec4(v_cur.y, v_cur.z, v_cur.w, v_nxt.x)
+                                                  : (rem == 2u) ? vec4(v_cur.z, v_cur.w, v_nxt.x, v_nxt.y)
+                                                                : vec4(v_cur.w, v_nxt.x, v_nxt.y, v_nxt.z);
+                                    const uint p_hi = softmax_loops - 4u * k;
+                                    Pf[p_hi - 1u] += b4.x;
+                                    Pf[p_hi - 2u] += b4.y;
+                                    Pf[p_hi - 3u] += b4.z;
+                                    Pf[p_hi - 4u] += b4.w;
+                                    v_cur = v_nxt;
+                                }
+                            } else {
+                                [[unroll]] for (uint idx = 0; idx < softmax_loops / 4u; ++idx) {
+                                    const ivec4 bi4 = I32V4Poolsh.I32V4sh[bish_base + idx];
+                                    Pf[4u * idx + 0u] += (bi4.x == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.x)];
+                                    Pf[4u * idx + 1u] += (bi4.y == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.y)];
+                                    Pf[4u * idx + 2u] += (bi4.z == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.z)];
+                                    Pf[4u * idx + 3u] += (bi4.w == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.w)];
+                                }
+                            }
+                        }
+                    }
+                    bidx_offset += step_p / 4;
                 }
             }
 
@@ -790,8 +908,14 @@ void main() {
     Mf = F32Poolsh.F32sh[sg_o_r * TN + lane_c];
     Lf = F32Poolsh.F32sh[qk_sg * TN + sg_o_r * TN + lane_c];
 
+    const uint sg_out_r = out_r * folded_row_wg + sg_o_r_row * TN + lane_c;
     float Lfrcp;
     if ((p.flag & SINK_ENABLE_BIT) != 0) {
+        const uint head_q_sink = head_q_idx * gqa_fold + sg_o_r_h;
+        const uint sink_idx = ((p.flag & SINK_PER_TOK_BIT) != 0)
+            ? ((batch_idx * p.neq1 + min(sg_out_r, p.neq1 - 1)) * p.neq2 + head_q_sink)
+            : head_q_sink;
+        const float sink = data_s[sink_idx];
         float sink_emf = Mf - sink;
         sink_emf = exp(sink_emf);
         float Lf_sink = Lf * sink_emf;
@@ -807,7 +931,6 @@ void main() {
         Of[out_c] *= Lfrcp;
     }
 
-    const uint sg_out_r = out_r * folded_row_wg + sg_o_r_row * TN + lane_c;
     [[unroll]] for (uint o_chunk = 0; o_chunk < Bc / sg_mat_reduce / 4; ++o_chunk) {
         const uint out_c = sg_mat_reduce * 4 * o_chunk + sg_o_c * Bc + lane_r;
         if (sg_out_r < p.neq1 && out_c < HSV) {

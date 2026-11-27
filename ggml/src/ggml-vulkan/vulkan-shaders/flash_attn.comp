@@ -462,6 +462,26 @@ void main() {
             }
         }
 
+        if (INDEXED_BIAS) {
+            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                const uint32_t kv_pos = j * Bc + c * cols_per_iter + col_tid;
+                if (KV_bounds_check && kv_pos >= KV) {
+                    continue;
+                }
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    const uint32_t tr = tile_row(r);
+                    if (i * Br + tr < N) {
+                        const uint32_t q_row = (p.gqa_ratio > 1) ? gqa_iq1 : (i * Br + tr);
+                        const uint32_t q_head = (p.gqa_ratio > 1) ? (iq2 + tr) : iq2;
+                        const uint32_t tok = iq3 * p.ne2 + q_row;
+                        const int32_t b = data_bi[tok * KV + kv_pos];
+                        const float bv = data_bt[(tok * p.neq2 + q_head) * p.n_bias_bins + uint32_t(b)];
+                        Sf[r][c] += slope[r] * ACC_TYPE(bv);
+                    }
+                }
+            }
+        }
+
         float eMf[rows_per_thread];
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             float rowmaxf = NEG_FLT_MAX_OVER_2;
@@ -712,7 +732,15 @@ void main() {
 
     if ((p.mask_n_head_log2 & SINK_ENABLE_BIT) != 0) {
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
-            float sink = perElemOpGetSink(tile_row(r), 0u, ACC_TYPE(0), iq2);
+            const uint32_t tr = tile_row(r);
+            float sink;
+            if ((p.mask_n_head_log2 & SINK_PER_TOK_BIT) != 0) {
+                const uint32_t q_row = (p.gqa_ratio > 1) ? gqa_iq1 : min(i * Br + tr, p.ne2 - 1);
+                const uint32_t q_head = (p.gqa_ratio > 1) ? min(iq2 + tr, p.neq2 - 1) : iq2;
+                sink = data_s[(iq3 * p.ne2 + q_row) * p.neq2 + q_head];
+            } else {
+                sink = perElemOpGetSink(tr, 0u, ACC_TYPE(0), iq2);
+            }
 
             float ms = 1.0f;
             float vs = 1.0f;
