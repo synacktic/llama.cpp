@@ -4474,6 +4474,22 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 #undef GDN_CM1_SHADER
         }
 #endif
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT) && defined(GGML_VULKAN_BFLOAT16_GLSLC_SUPPORT)
+        // Intel Xe2/Xe3 SIMD16 8x16x16 bf16 XMX chunked GDN (V=32, 29.25 KB SLM -> 2 WGs/Xe-core, no maintenance1 needed)
+        if (gdn_chunked && !device->coopmat2 && !device->coopmat_m1_per_element_ops &&
+            device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE2 &&
+            device->coopmat_support && device->coopmat_bf16_support &&
+            device->coopmat_m == 8 && device->coopmat_n == 16 && device->coopmat_k == 16 &&
+            device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16 &&
+            gdn_shmem >= 30208u) {
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_v32[0],
+                "gated_delta_net_f32_cm1_xe", gated_delta_net_f32_cm1_xe_len, gated_delta_net_f32_cm1_xe_data,
+                "main", 7, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
+            ggml_vk_create_pipeline(device, device->pipeline_gated_delta_net_cm_v32[1],
+                "gated_delta_net_f32_cm1_xe_rep", gated_delta_net_f32_cm1_xe_rep_len, gated_delta_net_f32_cm1_xe_rep_data,
+                "main", 11, sizeof(vk_op_gated_delta_net_push_constants), {1, 1, 1}, {}, 1, true, true, 16);
+        }
+#endif
         GGML_UNUSED(gdn_chunked);
         GGML_UNUSED(gdn_shmem);
     }
@@ -11957,7 +11973,8 @@ void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, 
     const vk_pipeline & cm_v128 = ctx->device->pipeline_gated_delta_net_cm_v128[replay];
     const bool rdna3 = ctx->device->architecture == AMD_RDNA3;
     // RDNA3: the scan is faster below ~4k tokens
-    const uint32_t cm_min_tokens = rdna3 ? 4096u : 64u;
+    static const int cm_min_env = getenv("GGML_VK_GDN_CM_MIN_TOK") ? atoi(getenv("GGML_VK_GDN_CM_MIN_TOK")) : -1;
+    const uint32_t cm_min_tokens = cm_min_env >= 0 ? (uint32_t)cm_min_env : (rdna3 ? 4096u : 64u);
     const bool use_cm = (cm || cm_v32 || cm_v128) &&
         src_g->ne[0] == 1 && S_v == 128 && dst->src[0]->ne[0] == 128 && K == 1 && n_tokens >= cm_min_tokens && !keep;
 

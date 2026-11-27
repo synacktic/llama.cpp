@@ -1,0 +1,520 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+#extension GL_EXT_bfloat16 : require
+#extension GL_EXT_shared_memory_block : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_shuffle : enable
+#extension GL_KHR_cooperative_matrix : enable
+
+// Intel Xe2/Xe3 SIMD16 chunked gated-delta-net prefill (non-KDA, S_v == D == 128, K == 1).
+// Uses native 8x16x16 bfloat16 XMX cooperative matrices without VK_EXT_cooperative_matrix_maintenance1,
+// exploiting Xe2/Xe3's exact 8x16 f32 coopmat register layout (m[r] on lane c == (row=r, col=c)):
+// - V=32, NSUB=16 (WGS=256), 29.25 KB aliased SLM (<= 32 KB -> 2 WGs/Xe-core for barrier hiding)
+// - Every MatrixUseA load uses RowMajor ld=16 and every MatrixUseB load uses ColMajor
+//   -> 0 scalar 16-bit SLM loads/stores, 0 register spills (138 GRFs).
+#define OPD bfloat16_t
+
+#define C    16
+#define D    128
+#define DH   64        // half of D mirrored per Stage-2 pass (keeps SLM <= 32 KB -> 2 WGs/Xe-core)
+#define LDS  72        // DH + 8 padding (144 B/col, breaks 32-way SLM bank conflicts, 16 B aligned)
+#define TM   8
+#define TN   16
+#define KT   16
+#define V    32
+#define NSUB 16
+#define WGS  256
+
+#define STATE_TILES ((D / TM) * (V / TN))
+#define PER_WARP    (STATE_TILES / NSUB)
+#define VT          (V / TN)
+#define CT          (C / TM)
+#define NQK         ((C * D) / WGS)
+
+#define TILE_R(ti) (((ti) / VT) * TM)
+#define TILE_C(ti) (((ti) % VT) * TN)
+
+// Unified 29,952 B (29.25 KB <= 32 KB) aliased SLM pool (all byte offsets are 256B-aligned).
+//   [0 .. 8192)     : QH/QL (Stage 1..2b); KTH/KTL [128x16] ROW ld=16 (Stage 4..6); replay scratch (pre-loop).
+//   [8192 .. 16384) : KH/KL [8 chunks][16x16] ld=16 (Stage 1..4).
+//   [16384 .. 25600): SH/SL [64x32] COL ld=LDS=72 (Stage 1..2b);
+//                     IH/IL [16x16] ROW (1024 B) + SOH/SOL [16x32] COL (2048 B) during Stage 3..5.
+//   [25600 .. 27648): DH/DL [16x32] COL ld=16 (Stage 2b..6).
+//   [27648 .. 28672): PH/PL [16x16] ROW ld=16 (Stage 2b..5).
+//   [28672 .. 29696): LOWER (256 u32, Stage 2b..3).
+//   [29696 .. 29952): SCAN (prefix[16], beta[16], ep[16], carry[16] = 64 f32).
+#define SHMEM_BYTES 29952u
+
+#define OFF_QH_BF    (0u     / 2u)
+#define OFF_QL_BF    (4096u  / 2u)
+#define OFF_KTH_BF   (0u     / 2u)
+#define OFF_KTL_BF   (4096u  / 2u)
+#define OFF_KH_BF    (8192u  / 2u)
+#define OFF_KL_BF    (12288u / 2u)
+#define OFF_SH_BF    (16384u / 2u)
+#define OFF_SL_BF    (20992u / 2u)
+#define OFF_IH_BF    (16384u / 2u)
+#define OFF_IL_BF    (16896u / 2u)
+#define OFF_SOH_BF   (17408u / 2u)
+#define OFF_SOL_BF   (18432u / 2u)
+#define OFF_DH_BF    (25600u / 2u)
+#define OFF_DL_BF    (26624u / 2u)
+#define OFF_PH_BF    (27648u / 2u)
+#define OFF_PL_BF    (28160u / 2u)
+#define OFF_LOW_U32  (28672u / 4u)
+#define OFF_SCAN_F32 (29696u / 4u)
+#define OFF_PREFIX   (OFF_SCAN_F32 + 0u)
+#define OFF_BETA     (OFF_SCAN_F32 + 16u)
+#define OFF_EP       (OFF_SCAN_F32 + 32u)
+#define OFF_CARRY    (OFF_SCAN_F32 + 48u)
+
+layout(local_size_x = WGS, local_size_y = 1, local_size_z = 1) in;
+
+#include "gated_delta_net_cm.glsl"
+
+shared sh_bf16_blk { OPD   BF[SHMEM_BYTES / 2u];    } ShBF;
+shared sh_u32_blk  { uint  U32[SHMEM_BYTES / 4u];   } ShU32;
+shared sh_u32v2_blk{ uvec2 U64[SHMEM_BYTES / 8u];   } ShU64;
+shared sh_u32v4_blk{ uvec4 U128[SHMEM_BYTES / 16u]; } ShU128;
+shared sh_f32_blk  { float F32[SHMEM_BYTES / 4u];   } ShF32;
+
+#define SG   gl_ScopeSubgroup
+#define MUA  gl_MatrixUseA
+#define MUB  gl_MatrixUseB
+#define MACC gl_MatrixUseAccumulator
+#define ROW  gl_CooperativeMatrixLayoutRowMajor
+#define COL  gl_CooperativeMatrixLayoutColumnMajor
+
+// 3x bf16 product accumulated into f32 acc (hi/lo split for ~fp32 accuracy).
+#define PRODUCT(acc, ah, al, bh, bl) \
+    acc = coopMatMulAdd(al, bh, acc); \
+    acc = coopMatMulAdd(ah, bl, acc); \
+    acc = coopMatMulAdd(ah, bh, acc);
+
+// Split 2 floats into packed u32 of (hi0, hi1) and (lo0, lo1) bfloat16 pairs.
+void split_pack2(const float x0, const float x1, out uint ph, out uint pl) {
+    const float h0 = float(OPD(x0));
+    const float h1 = float(OPD(x1));
+    const float l0 = float(OPD(x0 - h0));
+    const float l1 = float(OPD(x1 - h1));
+    ph = (floatBitsToUint(h0) >> 16u) | floatBitsToUint(h1);
+    pl = (floatBitsToUint(l0) >> 16u) | floatBitsToUint(l1);
+}
+
+void split_store8(const float v[8], const uint dst_bf_off_h, const uint dst_bf_off_l) {
+    uvec4 ph, pl;
+    split_pack2(v[0], v[1], ph.x, pl.x);
+    split_pack2(v[2], v[3], ph.y, pl.y);
+    split_pack2(v[4], v[5], ph.z, pl.z);
+    split_pack2(v[6], v[7], ph.w, pl.w);
+    ShU128.U128[dst_bf_off_h >> 3u] = ph;
+    ShU128.U128[dst_bf_off_l >> 3u] = pl;
+}
+
+void split_store_mat8(const coopmat<float, SG, TM, TN, MACC> m, const uint dst_bf_off_h, const uint dst_bf_off_l) {
+    uvec4 ph, pl;
+    split_pack2(m[0], m[1], ph.x, pl.x);
+    split_pack2(m[2], m[3], ph.y, pl.y);
+    split_pack2(m[4], m[5], ph.z, pl.z);
+    split_pack2(m[6], m[7], ph.w, pl.w);
+    ShU128.U128[dst_bf_off_h >> 3u] = ph;
+    ShU128.U128[dst_bf_off_l >> 3u] = pl;
+}
+
+void prefetch(const uint t0, const uint iq1, const uint iq3, const uint seq_id, const uint head_id,
+              const uint sg, const uint lane,
+              out float q[NQK], out float k[NQK], out float g, out float b) {
+    const uint n = t0 < p.n_tokens ? min(C, p.n_tokens - t0) : 0u;
+    const uint d0 = lane * NQK;
+    const uint q_base = iq3 * p.sq3 + (t0 + sg) * p.sq2 + iq1 * p.sq1 + d0;
+    const uint k_base = iq3 * p.sk3 + (t0 + sg) * p.sk2 + iq1 * p.sk1 + d0;
+    if (sg < n) {
+        [[unroll]] for (uint j = 0; j < NQK; ++j) {
+            q[j] = data_q[q_base + j] * p.scale;
+            k[j] = data_k[k_base + j];
+        }
+    } else {
+        [[unroll]] for (uint j = 0; j < NQK; ++j) {
+            q[j] = 0.0;
+            k[j] = 0.0;
+        }
+    }
+    g = 0.0;
+    b = 0.0;
+    if (sg == 0u && lane < n) {
+        const uint gb = seq_id * p.sb3 + (t0 + lane) * p.sb2 + head_id * p.sb1;
+        g = data_g[gb];
+        b = data_beta[gb];
+    }
+}
+
+void invert(const uint row, const uint lane) {
+    float x = (lane == row) ? 1.0 : ((lane < row) ? -uintBitsToFloat(ShU32.U32[OFF_LOW_U32 + row * C + lane]) : 0.0);
+    for (int pivot = int(row) - 1; pivot > 0; pivot--) {
+        const float xp = subgroupShuffle(x, uint(pivot));
+        if (lane < uint(pivot)) {
+            x -= xp * uintBitsToFloat(ShU32.U32[OFF_LOW_U32 + uint(pivot) * C + lane]);
+        }
+    }
+    const float x_odd = subgroupShuffleXor(x, 1u);
+    if ((lane & 1u) == 0u) {
+        uint ph, pl;
+        split_pack2(x, x_odd, ph, pl);
+        const uint idx_u32 = (row * C + lane) >> 1u;
+        ShU32.U32[(OFF_IH_BF >> 1u) + idx_u32] = ph;
+        ShU32.U32[(OFF_IL_BF >> 1u) + idx_u32] = pl;
+    }
+}
+
+void transpose_k_one(const uint id) {
+    const uint r_pair = id >> 2u;          // 0..63 -> dims 2*r_pair, 2*r_pair+1
+    const uint t_quad = (id & 3u) << 2u;   // 0, 4, 8, 12
+    const uint ch     = r_pair >> 3u;      // 0..7
+    const uint d_pair = r_pair & 7u;       // 0..7
+    const uint src_h  = (OFF_KH_BF >> 1u) + ch * 128u + t_quad * 8u + d_pair;
+    const uint src_l  = (OFF_KL_BF >> 1u) + ch * 128u + t_quad * 8u + d_pair;
+
+    const uint wh0 = ShU32.U32[src_h + 0u];
+    const uint wh1 = ShU32.U32[src_h + 8u];
+    const uint wh2 = ShU32.U32[src_h + 16u];
+    const uint wh3 = ShU32.U32[src_h + 24u];
+    const uint wl0 = ShU32.U32[src_l + 0u];
+    const uint wl1 = ShU32.U32[src_l + 8u];
+    const uint wl2 = ShU32.U32[src_l + 16u];
+    const uint wl3 = ShU32.U32[src_l + 24u];
+
+    const uint dst_h0 = (OFF_KTH_BF >> 2u) + (2u * r_pair + 0u) * 4u + (t_quad >> 2u);
+    const uint dst_h1 = (OFF_KTH_BF >> 2u) + (2u * r_pair + 1u) * 4u + (t_quad >> 2u);
+    const uint dst_l0 = (OFF_KTL_BF >> 2u) + (2u * r_pair + 0u) * 4u + (t_quad >> 2u);
+    const uint dst_l1 = (OFF_KTL_BF >> 2u) + (2u * r_pair + 1u) * 4u + (t_quad >> 2u);
+
+    ShU64.U64[dst_h0] = uvec2((wh0 & 0xFFFFu) | (wh1 << 16u), (wh2 & 0xFFFFu) | (wh3 << 16u));
+    ShU64.U64[dst_h1] = uvec2((wh0 >> 16u)    | (wh1 & 0xFFFF0000u), (wh2 >> 16u) | (wh3 & 0xFFFF0000u));
+    ShU64.U64[dst_l0] = uvec2((wl0 & 0xFFFFu) | (wl1 << 16u), (wl2 & 0xFFFFu) | (wl3 << 16u));
+    ShU64.U64[dst_l1] = uvec2((wl0 >> 16u)    | (wl1 & 0xFFFF0000u), (wl2 >> 16u) | (wl3 & 0xFFFF0000u));
+}
+
+float carry_decay(const uint valid, const uint tid) {
+    const float plast = ShF32.F32[OFF_PREFIX + valid - 1u];
+    if (tid < C) {
+        ShF32.F32[OFF_CARRY + tid] = exp(plast - ShF32.F32[OFF_PREFIX + tid]);
+    }
+    return exp(plast);
+}
+
+#ifdef GDN_REPLAY
+void replay(inout coopmat<float, SG, TM, TN, MACC> state[PER_WARP],
+            const uint seq_id, const uint head_id, const uint iq1, const uint v0,
+            const uint sg, const uint lane, const uint tid) {
+    const uint n_rep = replay_count(seq_id);
+    [[dont_unroll]] for (uint t = 0; t < n_rep; ++t) {
+        uint k_off, v_off;
+        float decay, beta;
+        replay_inputs(seq_id, head_id, iq1, t, k_off, v_off, decay, beta);
+        [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+            const uint ti = sg + j * NSUB;
+            const uint tr = TILE_R(ti);
+            const uint tc = TILE_C(ti);
+            state[j] *= decay;
+            float dot = 0.0;
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                dot += state[j][r] * data_pk[k_off + tr + r];
+            }
+            ShU32.U32[(ti / VT) * V + tc + lane] = floatBitsToUint(dot);
+        }
+        barrier();
+        if (tid < V) {
+            float dot = 0.0;
+            [[unroll]] for (uint i = 0; i < D / TM; ++i) {
+                dot += uintBitsToFloat(ShU32.U32[i * V + tid]);
+            }
+            ShU32.U32[tid] = floatBitsToUint(beta * (data_pv[v_off + v0 + tid] - dot));
+        }
+        barrier();
+        [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+            const uint ti = sg + j * NSUB;
+            const uint tr = TILE_R(ti);
+            const uint tc = TILE_C(ti);
+            const float d_col = uintBitsToFloat(ShU32.U32[tc + lane]);
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                state[j][r] += data_pk[k_off + tr + r] * d_col;
+            }
+        }
+        barrier();
+    }
+}
+#endif
+
+void main() {
+    const uint head_id = gl_WorkGroupID.z;
+    const uint seq_id  = gl_WorkGroupID.y;
+    const uint sg      = gl_SubgroupID;
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint tid     = gl_LocalInvocationID.x;
+    const uint v0      = gl_WorkGroupID.x * V;
+
+    const uint iq1 = head_id % p.neq1;
+    const uint iq3 = seq_id / p.rq3;
+
+    const uint state_base = (seq_id * p.H + head_id) * (D * D);
+
+    // state[0] covers rows 0..63 (ti = sg in 0..15); state[1] covers rows 64..127 (ti = sg + 16 in 16..31).
+    coopmat<float, SG, TM, TN, MACC> state[PER_WARP];
+    [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+        const uint ti = sg + j * NSUB;
+        coopMatLoad(state[j], data_state, state_base + (v0 + TILE_C(ti)) * D + TILE_R(ti), D, COL);
+    }
+
+#ifdef GDN_REPLAY
+    replay(state, seq_id, head_id, iq1, v0, sg, lane, tid);
+#endif
+
+    float qreg[NQK], kreg[NQK], greg, breg;
+    prefetch(0u, iq1, iq3, seq_id, head_id, sg, lane, qreg, kreg, greg, breg);
+
+    const uint qk_dst = (lane >> 1u) * 256u + sg * 16u + ((lane & 1u) << 3u);
+    const uint s_dst  = (TILE_C(sg) + lane) * LDS + TILE_R(sg);
+
+    for (uint t0 = 0u; t0 < p.n_tokens; t0 += C) {
+        const uint valid = min(C, p.n_tokens - t0);
+
+        barrier();
+        if (sg == 0u) {
+            const float acc = subgroupInclusiveAdd(greg);
+            ShF32.F32[OFF_PREFIX + lane] = acc;
+            ShF32.F32[OFF_EP     + lane] = exp(acc);
+            ShF32.F32[OFF_BETA   + lane] = breg;
+        }
+        split_store8(qreg, OFF_QH_BF + qk_dst, OFF_QL_BF + qk_dst);
+        split_store8(kreg, OFF_KH_BF + qk_dst, OFF_KL_BF + qk_dst);
+        split_store_mat8(state[0], OFF_SH_BF + s_dst, OFF_SL_BF + s_dst);
+        barrier();
+
+        prefetch(t0 + C, iq1, iq3, seq_id, head_id, sg, lane, qreg, kreg, greg, breg);
+        const float cdecay = carry_decay(valid, tid);
+
+        // Stage 2a (D = 0..63, chunks 0..3)
+        coopmat<float, SG, TM, TN, MACC> acc2 = coopmat<float, SG, TM, TN, MACC>(0.0);
+        float vreg[TM];
+        if (sg < 2u * CT) {
+            const bool gram = sg < CT;
+            const uint r_o  = (sg % CT) * TM;
+            [[unroll]] for (uint ch = 0u; ch < 4u; ++ch) {
+                coopmat<OPD, SG, TM, KT, MUA> ah, al;
+                if (gram) {
+                    coopMatLoad(ah, ShBF.BF, OFF_KH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                    coopMatLoad(al, ShBF.BF, OFF_KL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                } else {
+                    coopMatLoad(ah, ShBF.BF, OFF_QH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                    coopMatLoad(al, ShBF.BF, OFF_QL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                }
+                coopmat<OPD, SG, KT, TN, MUB> bh, bl;
+                coopMatLoad(bh, ShBF.BF, OFF_KH_BF + ch * 256u, 16u, COL);
+                coopMatLoad(bl, ShBF.BF, OFF_KL_BF + ch * 256u, 16u, COL);
+                PRODUCT(acc2, ah, al, bh, bl);
+            }
+        } else if (sg < 2u * CT + CT * VT) {
+            const uint id  = sg - 2u * CT;
+            const uint r_o = (id / VT) * TM;
+            const uint c_o = (id % VT) * TN;
+            [[unroll]] for (uint ch = 0u; ch < 4u; ++ch) {
+                coopmat<OPD, SG, TM, KT, MUA> qh, ql;
+                coopMatLoad(qh, ShBF.BF, OFF_QH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopMatLoad(ql, ShBF.BF, OFF_QL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopmat<OPD, SG, KT, TN, MUB> sbh, sbl;
+                coopMatLoad(sbh, ShBF.BF, OFF_SH_BF + c_o * LDS + ch * 16u, LDS, COL);
+                coopMatLoad(sbl, ShBF.BF, OFF_SL_BF + c_o * LDS + ch * 16u, LDS, COL);
+                PRODUCT(acc2, qh, ql, sbh, sbl);
+            }
+        } else if (sg < 2u * CT + 2u * CT * VT) {
+            const uint id  = sg - (2u * CT + CT * VT);
+            const uint r_o = (id / VT) * TM;
+            const uint c_o = (id % VT) * TN;
+            const uint v_base = seq_id * p.sv3 + head_id * p.sv1 + v0 + c_o + (t0 + r_o) * p.sv2;
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                vreg[r] = (r_o + r < valid) ? data_v[v_base + r * p.sv2 + lane] : 0.0;
+            }
+            [[unroll]] for (uint ch = 0u; ch < 4u; ++ch) {
+                coopmat<OPD, SG, TM, KT, MUA> kh, kl;
+                coopMatLoad(kh, ShBF.BF, OFF_KH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopMatLoad(kl, ShBF.BF, OFF_KL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopmat<OPD, SG, KT, TN, MUB> sbh, sbl;
+                coopMatLoad(sbh, ShBF.BF, OFF_SH_BF + c_o * LDS + ch * 16u, LDS, COL);
+                coopMatLoad(sbl, ShBF.BF, OFF_SL_BF + c_o * LDS + ch * 16u, LDS, COL);
+                PRODUCT(acc2, kh, kl, sbh, sbl);
+            }
+        }
+
+        barrier();
+        split_store_mat8(state[1], OFF_SH_BF + s_dst, OFF_SL_BF + s_dst);
+        barrier();
+
+        // Stage 2b (D = 64..127, chunks 4..7) + epilogues
+        coopmat<float, SG, TM, TN, MACC> base_r = coopmat<float, SG, TM, TN, MACC>(0.0);
+        if (sg < 2u * CT) {
+            const bool gram = sg < CT;
+            const uint r_o  = (sg % CT) * TM;
+            [[unroll]] for (uint ch = 4u; ch < 8u; ++ch) {
+                coopmat<OPD, SG, TM, KT, MUA> ah, al;
+                if (gram) {
+                    coopMatLoad(ah, ShBF.BF, OFF_KH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                    coopMatLoad(al, ShBF.BF, OFF_KL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                } else {
+                    coopMatLoad(ah, ShBF.BF, OFF_QH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                    coopMatLoad(al, ShBF.BF, OFF_QL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                }
+                coopmat<OPD, SG, KT, TN, MUB> bh, bl;
+                coopMatLoad(bh, ShBF.BF, OFF_KH_BF + ch * 256u, 16u, COL);
+                coopMatLoad(bl, ShBF.BF, OFF_KL_BF + ch * 256u, 16u, COL);
+                PRODUCT(acc2, ah, al, bh, bl);
+            }
+            const float p_col = ShF32.F32[OFF_PREFIX + lane];
+            if (gram) {
+                [[unroll]] for (uint r = 0; r < TM; ++r) {
+                    const uint rr = r_o + r;
+                    if (lane < rr) {
+                        ShU32.U32[OFF_LOW_U32 + rr * C + lane] = floatBitsToUint(acc2[r] * exp(ShF32.F32[OFF_PREFIX + rr] - p_col) * ShF32.F32[OFF_BETA + rr]);
+                    }
+                }
+            } else {
+                [[unroll]] for (uint r = 0; r < TM; ++r) {
+                    const uint rr = r_o + r;
+                    const float v = (lane <= rr) ? (acc2[r] * exp(ShF32.F32[OFF_PREFIX + rr] - p_col)) : 0.0;
+                    const float v_odd = subgroupShuffleXor(v, 1u);
+                    if ((lane & 1u) == 0u) {
+                        uint ph, pl;
+                        split_pack2(v, v_odd, ph, pl);
+                        const uint idx_u32 = (rr * C + lane) >> 1u;
+                        ShU32.U32[(OFF_PH_BF >> 1u) + idx_u32] = ph;
+                        ShU32.U32[(OFF_PL_BF >> 1u) + idx_u32] = pl;
+                    }
+                }
+            }
+        } else if (sg < 2u * CT + CT * VT) {
+            const uint id  = sg - 2u * CT;
+            const uint r_o = (id / VT) * TM;
+            const uint c_o = (id % VT) * TN;
+            [[unroll]] for (uint ch = 4u; ch < 8u; ++ch) {
+                coopmat<OPD, SG, TM, KT, MUA> qh, ql;
+                coopMatLoad(qh, ShBF.BF, OFF_QH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopMatLoad(ql, ShBF.BF, OFF_QL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopmat<OPD, SG, KT, TN, MUB> sbh, sbl;
+                coopMatLoad(sbh, ShBF.BF, OFF_SH_BF + c_o * LDS + (ch - 4u) * 16u, LDS, COL);
+                coopMatLoad(sbl, ShBF.BF, OFF_SL_BF + c_o * LDS + (ch - 4u) * 16u, LDS, COL);
+                PRODUCT(acc2, qh, ql, sbh, sbl);
+            }
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                base_r[r] = ShF32.F32[OFF_EP + r_o + r] * acc2[r];
+            }
+        } else if (sg < 2u * CT + 2u * CT * VT) {
+            const uint id  = sg - (2u * CT + CT * VT);
+            const uint r_o = (id / VT) * TM;
+            const uint c_o = (id % VT) * TN;
+            [[unroll]] for (uint ch = 4u; ch < 8u; ++ch) {
+                coopmat<OPD, SG, TM, KT, MUA> kh, kl;
+                coopMatLoad(kh, ShBF.BF, OFF_KH_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopMatLoad(kl, ShBF.BF, OFF_KL_BF + ch * 256u + r_o * 16u, 16u, ROW);
+                coopmat<OPD, SG, KT, TN, MUB> sbh, sbl;
+                coopMatLoad(sbh, ShBF.BF, OFF_SH_BF + c_o * LDS + (ch - 4u) * 16u, LDS, COL);
+                coopMatLoad(sbl, ShBF.BF, OFF_SL_BF + c_o * LDS + (ch - 4u) * 16u, LDS, COL);
+                PRODUCT(acc2, kh, kl, sbh, sbl);
+            }
+            float dv[8];
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                const uint rr = r_o + r;
+                dv[r] = ShF32.F32[OFF_BETA + rr] * (vreg[r] - ShF32.F32[OFF_EP + rr] * acc2[r]);
+            }
+            const uint d_col_off = (c_o + lane) * 16u + r_o;
+            split_store8(dv, OFF_DH_BF + d_col_off, OFF_DL_BF + d_col_off);
+        }
+        barrier();
+
+        // Stage 3: Invert (I + L)^-1 -> OFF_IH/IL (all 16 subgroups)
+        invert(sg, lane);
+        barrier();
+
+        // Stage 4: sg 0..3 compute solved = (I + L)^-1 @ delta while sg 4..11 transpose KH/KL -> KTH/KTL in parallel!
+        if (sg < CT * VT) {
+            const uint r_o = (sg / VT) * TM;
+            const uint c_o = (sg % VT) * TN;
+            coopmat<float, SG, TM, TN, MACC> solved = coopmat<float, SG, TM, TN, MACC>(0.0);
+            coopmat<OPD, SG, TM, C, MUA> ih, il;
+            coopMatLoad(ih, ShBF.BF, OFF_IH_BF + r_o * 16u, 16u, ROW);
+            coopMatLoad(il, ShBF.BF, OFF_IL_BF + r_o * 16u, 16u, ROW);
+            coopmat<OPD, SG, C, TN, MUB> dh, dl;
+            coopMatLoad(dh, ShBF.BF, OFF_DH_BF + c_o * 16u, 16u, COL);
+            coopMatLoad(dl, ShBF.BF, OFF_DL_BF + c_o * 16u, 16u, COL);
+            PRODUCT(solved, ih, il, dh, dl);
+            const uint so_off = (c_o + lane) * 16u + r_o;
+            split_store_mat8(solved, OFF_SOH_BF + so_off, OFF_SOL_BF + so_off);
+        } else if (sg < CT * VT + 8u) {
+            const uint id = (sg - CT * VT) * 16u + lane;
+            transpose_k_one(id);
+            transpose_k_one(id + 128u);
+        }
+        barrier();
+
+        // Stage 5: out = base_r + P @ solved (sg 4..7) + delta2 = solved * carry (all 256 threads)
+        if (sg >= 2u * CT && sg < 2u * CT + CT * VT) {
+            const uint id  = sg - 2u * CT;
+            const uint r_o = (id / VT) * TM;
+            const uint c_o = (id % VT) * TN;
+            coopmat<float, SG, TM, TN, MACC> O = base_r;
+            coopmat<OPD, SG, TM, C, MUA> ph, pl;
+            coopMatLoad(ph, ShBF.BF, OFF_PH_BF + r_o * 16u, 16u, ROW);
+            coopMatLoad(pl, ShBF.BF, OFF_PL_BF + r_o * 16u, 16u, ROW);
+            coopmat<OPD, SG, C, TN, MUB> svh, svl;
+            coopMatLoad(svh, ShBF.BF, OFF_SOH_BF + c_o * 16u, 16u, COL);
+            coopMatLoad(svl, ShBF.BF, OFF_SOL_BF + c_o * 16u, 16u, COL);
+            PRODUCT(O, ph, pl, svh, svl);
+            const uint out_base = (seq_id * p.n_tokens * p.H + head_id) * D + v0 + c_o + (t0 + r_o) * (D * p.H);
+            [[unroll]] for (uint r = 0; r < TM; ++r) {
+                if (r_o + r < valid) {
+                    data_dst[out_base + r * (D * p.H) + lane] = O[r];
+                }
+            }
+        }
+        {
+            const uint c_idx   = tid >> 3u;           // 0..31
+            const uint r_pair  = (tid & 7u) << 1u;    // 0, 2, ..., 14
+            const uint idx_u32 = (c_idx * 16u + r_pair) >> 1u;
+            const uint sh_w = ShU32.U32[(OFF_SOH_BF >> 1u) + idx_u32];
+            const uint sl_w = ShU32.U32[(OFF_SOL_BF >> 1u) + idx_u32];
+            const float sv0 = uintBitsToFloat(sh_w << 16u) + uintBitsToFloat(sl_w << 16u);
+            const float sv1 = uintBitsToFloat(sh_w & 0xFFFF0000u) + uintBitsToFloat(sl_w & 0xFFFF0000u);
+            uint ph, pl;
+            split_pack2(sv0 * ShF32.F32[OFF_CARRY + r_pair + 0u],
+                        sv1 * ShF32.F32[OFF_CARRY + r_pair + 1u], ph, pl);
+            ShU32.U32[(OFF_DH_BF >> 1u) + idx_u32] = ph;
+            ShU32.U32[(OFF_DL_BF >> 1u) + idx_u32] = pl;
+        }
+        barrier();
+
+        // Stage 6: state = cdecay * state + K^T @ delta2 (all 16 subgroups)
+        [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+            const uint ti = sg + j * NSUB;
+            coopmat<OPD, SG, TM, C, MUA> kth, ktl;
+            coopMatLoad(kth, ShBF.BF, OFF_KTH_BF + TILE_R(ti) * 16u, 16u, ROW);
+            coopMatLoad(ktl, ShBF.BF, OFF_KTL_BF + TILE_R(ti) * 16u, 16u, ROW);
+            coopmat<OPD, SG, C, TN, MUB> dh, dl;
+            coopMatLoad(dh, ShBF.BF, OFF_DH_BF + TILE_C(ti) * 16u, 16u, COL);
+            coopMatLoad(dl, ShBF.BF, OFF_DL_BF + TILE_C(ti) * 16u, 16u, COL);
+            state[j] = state[j] * cdecay;
+            PRODUCT(state[j], kth, ktl, dh, dl);
+        }
+    }
+
+    // Store final state [D x V] back to dst (col-major, ld = D)
+    [[unroll]] for (uint j = 0; j < PER_WARP; ++j) {
+        const uint ti = sg + j * NSUB;
+        const uint s_out = p.s_off + state_base + (v0 + TILE_C(ti) + lane) * D + TILE_R(ti);
+        [[unroll]] for (uint r = 0; r < TM; ++r) {
+            data_dst[s_out + r] = state[j][r];
+        }
+    }
+}
