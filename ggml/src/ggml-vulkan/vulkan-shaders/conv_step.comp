@@ -22,6 +22,7 @@ layout(push_constant) uniform parameter
     float scale; uint silu;
     uint has_dyn; uint ch_per_head; uint n_heads; uint y_offset;
     uint n_tail; uint tile_t; uint tail_ch_first;
+    uint has_add; uint r_offset; uint r_nb1; uint r_nb2; uint da_offset;
 };
 
 layout(binding = 0, std430) buffer P { float data_p[]; };
@@ -29,6 +30,8 @@ layout(binding = 1, std430) readonly buffer X { float data_x[]; };
 layout(binding = 2, std430) readonly buffer W { float data_w[]; };
 layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
 layout(binding = 4, std430) readonly buffer Y { float data_y[]; };   // dynamic taps [nc, n_heads, T*n_seqs]
+layout(binding = 5, std430) readonly buffer R { float data_r[]; };   // optional fused residual add
+layout(binding = 6, std430) writeonly buffer DA { float data_da[]; }; // optional fused add output
 
 void write_tail(const uint c, const uint s, const uint ti, const float v) {
     if ((tail_ch_first & 2u) != 0u) {
@@ -122,6 +125,11 @@ void main() {
         if (silu != 0u) {
             o = o/(1.0f + exp(-o));
         }
-        data_d[d_offset + (s*T + t)*C + c] = o;
+        if (has_add != 0u) {
+            const float rv = data_r[r_offset + s*r_nb2 + t*r_nb1 + c];
+            data_da[da_offset + (s*T + t)*C + c] = rv + o;
+        } else {
+            data_d[d_offset + (s*T + t)*C + c] = o;
+        }
     }
 }

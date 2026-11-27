@@ -1,0 +1,63 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_embd;
+    uint k;
+    uint T;
+    uint g_nb1;
+    uint w_nb1;
+    uint cur_nb1;
+    uint msg_nb1;
+    uint d_nb1;
+    uint g_off;
+    uint w_off;
+    uint cur_off;
+    uint msg_off;
+    uint d_off;
+} p;
+
+layout(binding = 0, std430) readonly buffer G { vec4 data_g[]; };
+layout(binding = 1, std430) readonly buffer W { f16vec4 data_w[]; };
+layout(binding = 2, std430) readonly buffer C { float data_cur[]; };
+layout(binding = 3, std430) readonly buffer M { float data_msg[]; };
+layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint j = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
+    const uint t = gl_WorkGroupID.y;
+    if (j >= p.n_embd || t >= p.T) {
+        return;
+    }
+
+    const uint lane    = gl_SubgroupInvocationID;
+    const uint sg_sz   = gl_SubgroupSize;
+    const uint k4      = p.k >> 2u;
+    const uint g_base  = p.g_off + t * p.g_nb1;
+    const uint w0_base = p.w_off + j * p.w_nb1;
+    const uint w1_base = p.w_off + (j + p.n_embd) * p.w_nb1;
+
+    float d0 = 0.0f;
+    float d1 = 0.0f;
+    for (uint i = lane; i < k4; i += sg_sz) {
+        const vec4 g = data_g[g_base + i];
+        d0 += dot(vec4(data_w[w0_base + i]), g);
+        d1 += dot(vec4(data_w[w1_base + i]), g);
+    }
+
+    d0 = subgroupAdd(d0);
+    d1 = subgroupAdd(d1);
+
+    if (lane == 0u) {
+        const float c = data_cur[p.cur_off + t * p.cur_nb1 + j];
+        const float m = data_msg[p.msg_off + t * p.msg_nb1 + j];
+        data_d[p.d_off + t * p.d_nb1 + j] = (c + tanh(d0) * c) + tanh(d1) * m;
+    }
+}

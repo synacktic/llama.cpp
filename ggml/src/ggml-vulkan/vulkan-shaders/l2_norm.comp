@@ -1,5 +1,71 @@
 #version 450
 
+#ifdef MUL_L2_NORM
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#define BLOCK_SIZE 64
+layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ne00; uint ne01; uint ne02; uint ne03;
+    uint nb01; uint nb02; uint nb03;
+    uint b_ne01; uint b_ne02; uint b_nb01; uint b_nb02;
+    uint has_post_mul; uint c_ne02; uint c_nb02;
+    uint d_nb01; uint d_nb02; uint d_nb03;
+    uint a_off; uint b_off; uint c_off; uint d_off;
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly buffer A4 { vec4 data_a4[]; };
+layout(binding = 1, std430) readonly buffer B4 { vec4 data_b4[]; };
+layout(binding = 2, std430) readonly buffer C  { float data_c[]; };
+layout(binding = 3, std430) writeonly buffer D4 { vec4 data_d4[]; };
+
+void main() {
+    const uint wg_idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    const uint row = wg_idx * gl_NumSubgroups + gl_SubgroupID;
+    if (row >= p.ne01 * p.ne02 * p.ne03) { return; }
+
+    const uint i1 = row % p.ne01;
+    const uint t1 = row / p.ne01;
+    const uint i2 = t1 % p.ne02;
+    const uint i3 = t1 / p.ne02;
+
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint sg_sz = gl_SubgroupSize;
+    const uint n4    = p.ne00 >> 2u;
+    const uint a4    = p.a_off + i1 * p.nb01 + i2 * p.nb02 + i3 * p.nb03;
+    const uint b4    = p.b_off + (i1 % p.b_ne01) * p.b_nb01 + (i2 % p.b_ne02) * p.b_nb02;
+    const uint d4    = p.d_off + i1 * p.d_nb01 + i2 * p.d_nb02 + i3 * p.d_nb03;
+    const float post = (p.has_post_mul != 0u) ? data_c[p.c_off + (i2 % p.c_ne02) * p.c_nb02] : 1.0f;
+
+    if (n4 <= 2u * sg_sz) {
+        const vec4 v0 = (lane < n4) ? (data_a4[a4 + lane] * data_b4[b4 + lane]) : vec4(0.0f);
+        const vec4 v1 = (lane + sg_sz < n4) ? (data_a4[a4 + lane + sg_sz] * data_b4[b4 + lane + sg_sz]) : vec4(0.0f);
+        const float ss = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+        const float scale = post / max(sqrt(ss), p.eps);
+        if (lane < n4) {
+            data_d4[d4 + lane] = v0 * scale;
+        }
+        if (lane + sg_sz < n4) {
+            data_d4[d4 + lane + sg_sz] = v1 * scale;
+        }
+    } else {
+        float ss = 0.0f;
+        for (uint i = lane; i < n4; i += sg_sz) {
+            const vec4 v = data_a4[a4 + i] * data_b4[b4 + i];
+            ss += dot(v, v);
+        }
+        ss = subgroupAdd(ss);
+        const float scale = post / max(sqrt(ss), p.eps);
+        for (uint i = lane; i < n4; i += sg_sz) {
+            data_d4[d4 + i] = (data_a4[a4 + i] * data_b4[b4 + i]) * scale;
+        }
+    }
+}
+#else
 #include "generic_unary_head.glsl"
 #include "types.glsl"
 
@@ -114,4 +180,5 @@ void main() {
         data_d[d_base + i0*p.nb10] = D_TYPE(scale * FLOAT_TYPE(data_a[a_base + i0*p.nb00]));
     }
 }
+#endif
 #endif

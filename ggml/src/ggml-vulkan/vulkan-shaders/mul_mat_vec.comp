@@ -71,7 +71,11 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         uint ibi = first_row*p.ncols;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = (ibi + col)/QUANT_K; // block index
+#ifdef FUSE_SITU
+            ibi += p.stride_d * p.ncols;
+#else
             ibi += p.ncols;
+#endif
 
 #if K_PER_ITER == 8
             vec4 v = dequantize4(ib, iqs, a_offset);
@@ -127,7 +131,11 @@ void iter_aligned_nonquant(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint
         uint ibi = first_row*p.ncols;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {
             const uint ib = (ibi + col)/QUANT_K; // block index
+#ifdef FUSE_SITU
+            ibi += p.stride_d * p.ncols;
+#else
             ibi += p.ncols;
+#endif
 
             const vec4 v = dequantize4_2aligned(ib, iqs, a_offset);
 
@@ -246,11 +254,18 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 }
 
 void main() {
-    const uint first_row = NUM_ROWS * MMV_ROW_BLOCK;
-
 #ifdef NEEDS_INIT_IQ_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
 #endif
+
+#ifdef FUSE_SITU
+    const uint first_row = MMV_ROW_BLOCK;
+    if (first_row >= p.stride_d) {
+        return;
+    }
+    compute_outputs(first_row, 2);
+#else
+    const uint first_row = NUM_ROWS * MMV_ROW_BLOCK;
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
@@ -261,4 +276,5 @@ void main() {
         }
         compute_outputs(first_row, min(NUM_ROWS, p.stride_d - first_row));
     }
+#endif
 }

@@ -361,6 +361,28 @@ ggml_tensor * llama_model_inkling2::graph::control(ggml_tensor * cur, ggml_tenso
         // [cur; message] as rows: one rms_norm normalizes both, and the normalized rows are the gate input in order
         cur     = ggml_is_contiguous(cur)     ? cur     : ggml_cont(ctx0, cur);
         message = ggml_is_contiguous(message) ? message : ggml_cont(ctx0, message);
+        if (n_tokens <= 8) {
+            // Decode / verify path: keep both single-consumer so backends can fuse
+            // CONCAT+RMS_NORM+ctrl_down and ctrl_gain+TANH+cur/msg residual mix cleanly.
+            ggml_build_forward_expand(gf, cur);
+            ggml_build_forward_expand(gf, message);
+            ggml_tensor * both = ggml_concat(ctx0,
+                    ggml_reshape_3d(ctx0, cur,     n_embd, 1, n_tokens),
+                    ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1); // [n_embd, 2, n_tokens]
+
+            ggml_tensor * gate = build_lora_mm(loop.ctrl_down[ctrl],
+                    ggml_reshape_2d(ctx0, ggml_rms_norm(ctx0, both, 1e-6f), 2*n_embd, n_tokens));
+            ggml_build_forward_expand(gf, gate);
+
+            ggml_tensor * t  = ggml_tanh(ctx0, build_lora_mm(loop.ctrl_gain[ctrl], gate));
+            ggml_tensor * t0 = ggml_view_2d(ctx0, t, n_embd, n_tokens, t->nb[1], 0);
+            ggml_tensor * t1 = ggml_view_2d(ctx0, t, n_embd, n_tokens, t->nb[1], n_embd*ggml_element_size(t));
+            ggml_tensor * y0 = ggml_mul(ctx0, t0, cur);
+            ggml_tensor * y1 = ggml_mul(ctx0, t1, message);
+            ggml_tensor * out = ggml_add(ctx0, ggml_add(ctx0, cur, y0), y1);
+            ggml_build_forward_expand(gf, out);
+            return out;
+        }
         ggml_tensor * both = ggml_concat(ctx0,
                 ggml_reshape_3d(ctx0, cur,     n_embd, 1, n_tokens),
                 ggml_reshape_3d(ctx0, message, n_embd, 1, n_tokens), 1); // [n_embd, 2, n_tokens]

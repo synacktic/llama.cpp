@@ -892,6 +892,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
     vk_pipeline pipeline_dequant_mul_mat_vec_q8_1_f32_swiglu[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT][mul_mat_vec_max_cols];
     vk_pipeline pipeline_dequant_mul_mat_vec_id_q8_1_f32_swiglu[DMMV_WG_SIZE_COUNT][GGML_TYPE_COUNT];
+    vk_pipeline pipeline_dequant_mul_mat_vec_id_iq4_nl_f32_situ[DMMV_WG_SIZE_COUNT];
     vk_pipeline pipeline_dmmv_f32_small_m[mul_mat_vec_max_cols];
     vk_pipeline pipeline_dmmv_f16_small_m[mul_mat_vec_max_cols];
     vk_pipeline pipeline_dmmv_bf16_small_m[mul_mat_vec_max_cols];
@@ -970,6 +971,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_rms_norm_back_f32;
     vk_pipeline pipeline_l2_norm_f32;
     vk_pipeline pipeline_l2_norm_sg_f32;
+    vk_pipeline pipeline_l2_norm_sg_mul_f32;
     uint32_t l2_norm_sg_rows_per_wg = 0;
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
@@ -1031,6 +1033,9 @@ struct vk_device_struct {
     vk_pipeline pipeline_depth_mix_f32;
     vk_pipeline pipeline_depth_mix_batch_f32;
     vk_pipeline pipeline_conv_step_f32;
+    vk_pipeline pipeline_loop_ctrl_down_f16;
+    vk_pipeline pipeline_loop_ctrl_gain_mix_f16;
+    uint32_t    loop_ctrl_gain_mix_rows_per_wg = 0;
     vk_pipeline pipeline_rel_mask[2][2]; // [mask f16][out f16]
     vk_pipeline pipeline_dsv4_hc_post_nocomb_f32;
     vk_pipeline pipeline_top_k_mask_f16;
@@ -1411,6 +1416,11 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_mm_swiglu {};
+    bool fused_mmid_situ {};
+    bool fused_mul_l2_norm {};
+    bool fused_loop_ctrl_down {};
+    bool fused_loop_ctrl_gain_mix {};
+    bool fused_conv_step_add {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

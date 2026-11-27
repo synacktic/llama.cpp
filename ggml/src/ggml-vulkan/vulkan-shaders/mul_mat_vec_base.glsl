@@ -40,6 +40,8 @@ layout (push_constant) uniform parameter
     uint ne11;
     uint expert_i1;
     uint nbi1;
+    float situ_alpha;
+    float situ_limit;
 #else
     uint base_work_group_y;
     uint ne02;
@@ -102,7 +104,11 @@ void get_offsets(out uint a_offset, out uint b_offset, out uint d_offset) {
 }
 
 layout (constant_id = 0) const uint BLOCK_SIZE = 32;
+#ifdef FUSE_SITU
+layout (constant_id = 1) const uint NUM_ROWS = 2;
+#else
 layout (constant_id = 1) const uint NUM_ROWS = 1;
+#endif
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef FUSE_SWIGLU
@@ -204,6 +210,107 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp_up[NUM_C
 #endif
                 data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(val);
             }
+        }
+    }
+#endif
+}
+#endif
+#elif defined(FUSE_SITU)
+float situ_tanh(float x) {
+    return 1.0f - 2.0f / (exp(2.0f * x) + 1.0f);
+}
+
+float situ_eval(float a, float b) {
+    float act = p.situ_alpha * situ_tanh(a * (1.0f / p.situ_alpha));
+    act = act * (1.0f / (1.0f + exp(-a)));
+    if (p.situ_limit > 0.0f) {
+        b = p.situ_limit * situ_tanh(b * (1.0f / p.situ_limit));
+    }
+    return act * b;
+}
+
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n] = subgroupAdd(temp[j][n]);
+        }
+    }
+
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            FLOAT_TYPE val = FLOAT_TYPE(situ_eval(float(temp[j][0]), float(temp[j][1])));
+#ifdef MUL_MAT_ID
+            if (expert_skip) {
+                val = FLOAT_TYPE(0);
+            }
+#endif
+            data_d[j*p.batch_stride_d + d_offset + first_row] = D_TYPE(val);
+        }
+    }
+}
+#else
+shared FLOAT_TYPE tmpsh[NUM_COLS][NUM_ROWS][BLOCK_SIZE];
+
+void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
+#if USE_SUBGROUP_ADD
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            temp[j][n] = subgroupAdd(temp[j][n]);
+        }
+    }
+
+    if (gl_SubgroupInvocationID == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                tmpsh[j][n][gl_SubgroupID] = temp[j][n];
+            }
+        }
+    }
+    barrier();
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            FLOAT_TYPE a = FLOAT_TYPE(0);
+            FLOAT_TYPE b = FLOAT_TYPE(0);
+            [[unroll]] for (uint s = 0; s < gl_NumSubgroups; ++s) {
+                a += tmpsh[j][0][s];
+                b += tmpsh[j][1][s];
+            }
+            FLOAT_TYPE val = FLOAT_TYPE(situ_eval(float(a), float(b)));
+#ifdef MUL_MAT_ID
+            if (expert_skip) {
+                val = FLOAT_TYPE(0);
+            }
+#endif
+            data_d[j*p.batch_stride_d + d_offset + first_row] = D_TYPE(val);
+        }
+    }
+#else
+    [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+            tmpsh[j][n][tid] = temp[j][n];
+        }
+    }
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE/2; s > 0; s >>= 1) {
+        if (tid < s) {
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+                    tmpsh[j][n][tid] += tmpsh[j][n][tid + s];
+                }
+            }
+        }
+        barrier();
+    }
+    if (tid == 0) {
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            FLOAT_TYPE val = FLOAT_TYPE(situ_eval(float(tmpsh[j][0][0]), float(tmpsh[j][1][0])));
+#ifdef MUL_MAT_ID
+            if (expert_skip) {
+                val = FLOAT_TYPE(0);
+            }
+#endif
+            data_d[j*p.batch_stride_d + d_offset + first_row] = D_TYPE(val);
         }
     }
 #endif

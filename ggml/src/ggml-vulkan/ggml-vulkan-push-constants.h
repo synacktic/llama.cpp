@@ -110,6 +110,8 @@ struct vk_mat_vec_id_push_constants {
     uint32_t ne11;
     uint32_t expert_i1;
     uint32_t nbi1;
+    float situ_alpha;
+    float situ_limit;
 };
 
 struct vk_flash_attn_push_constants {
@@ -294,6 +296,30 @@ struct vk_op_conv_step_push_constants {
     float scale; uint32_t silu;
     uint32_t has_dyn; uint32_t ch_per_head; uint32_t n_heads; uint32_t y_offset;
     uint32_t n_tail; uint32_t tile_t; uint32_t tail_ch_first;
+    uint32_t has_add; uint32_t r_offset; uint32_t r_nb1; uint32_t r_nb2; uint32_t da_offset;
+};
+
+struct vk_op_mul_l2_norm_push_constants {
+    uint32_t ne00; uint32_t ne01; uint32_t ne02; uint32_t ne03;
+    uint32_t nb01; uint32_t nb02; uint32_t nb03;
+    uint32_t b_ne01; uint32_t b_ne02; uint32_t b_nb01; uint32_t b_nb02;
+    uint32_t has_post_mul; uint32_t c_ne02; uint32_t c_nb02;
+    uint32_t d_nb01; uint32_t d_nb02; uint32_t d_nb03;
+    uint32_t a_off; uint32_t b_off; uint32_t c_off; uint32_t d_off;
+    float eps;
+};
+
+struct vk_op_loop_ctrl_down_push_constants {
+    uint32_t n_embd; uint32_t m; uint32_t T;
+    uint32_t cur_nb1; uint32_t msg_nb1; uint32_t w_nb1; uint32_t d_nb1;
+    uint32_t cur_off; uint32_t msg_off; uint32_t w_off; uint32_t d_off;
+    float eps;
+};
+
+struct vk_op_loop_ctrl_gain_mix_push_constants {
+    uint32_t n_embd; uint32_t k; uint32_t T;
+    uint32_t g_nb1; uint32_t w_nb1; uint32_t cur_nb1; uint32_t msg_nb1; uint32_t d_nb1;
+    uint32_t g_off; uint32_t w_off; uint32_t cur_off; uint32_t msg_off; uint32_t d_off;
 };
 
 struct vk_op_rel_mask_push_constants {
