@@ -12,6 +12,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <thread>
 #include <unordered_map>
 
 static bool ggml_is_power_of_2(int n) {
@@ -2129,16 +2130,163 @@ bool llama_kv_cache::has_cell_ext() const {
 
 void llama_kv_cache::set_input_relative_pos(ggml_tensor * dst, const llama_ubatch * ubatch, uint32_t extent) const {
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
-    const int64_t n_kv = dst->ne[0];
-    std::vector<int32_t> data(n_kv * ubatch->n_tokens);
-    for (uint32_t i = 0; i < ubatch->n_tokens; ++i) {
-        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[i][0]));
-        for (int64_t j = 0; j < n_kv; ++j) {
-            const int64_t distance = cells.is_empty(j) ? -1 : int64_t(ubatch->pos[i]) - cells.pos_get(j);
-            data[i*n_kv + j] = distance >= 0 && distance < extent ? distance : extent;
-        }
+    const int64_t  n_kv     = dst->ne[0];
+    const uint32_t n_tokens = ubatch->n_tokens;
+    const size_t   n_total  = (size_t) n_kv * n_tokens;
+    if (n_total == 0) {
+        return;
     }
-    ggml_backend_tensor_set(dst, data.data(), 0, ggml_nbytes(dst));
+
+    const bool is_host = dst->buffer != nullptr && ggml_backend_buffer_is_host(dst->buffer);
+    thread_local std::vector<int32_t> scratch;
+    int32_t * data = nullptr;
+    if (is_host) {
+        data = (int32_t *) dst->data;
+    } else {
+        if (scratch.size() < n_total) {
+            scratch.resize(n_total);
+        }
+        data = scratch.data();
+    }
+
+    const int32_t ext_i32 = (int32_t) extent;
+    const int64_t ext_i64 = (int64_t) extent;
+
+    // Single-token decode fast path: zero extra allocations, one linear pass over cells.
+    if (n_tokens == 1) {
+        const auto & cells = v_cells.at(seq_to_stream.at(ubatch->seq_id[0][0]));
+        const int64_t p = (int64_t) ubatch->pos[0];
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (cells.is_empty(j)) {
+                data[j] = ext_i32;
+            } else {
+                const int64_t d = p - (int64_t) cells.pos_get(j);
+                data[j] = (d >= 0 && d < ext_i64) ? (int32_t) d : ext_i32;
+            }
+        }
+        if (!is_host) {
+            ggml_backend_tensor_set(dst, data, 0, ggml_nbytes(dst));
+        }
+        return;
+    }
+
+    // Fast check for the common single-stream batch case (avoids hash map + per-token stream table).
+    const uint32_t st0 = seq_to_stream.at(ubatch->seq_id[0][0]);
+    bool single_stream = true;
+    int64_t pos_min = (int64_t) ubatch->pos[0];
+    int64_t pos_max = pos_min;
+    for (uint32_t i = 1; i < n_tokens; ++i) {
+        if (seq_to_stream.at(ubatch->seq_id[i][0]) != st0) {
+            single_stream = false;
+            break;
+        }
+        const int64_t p = (int64_t) ubatch->pos[i];
+        if (p < pos_min) pos_min = p;
+        if (p > pos_max) pos_max = p;
+    }
+
+    auto run_parallel = [&](auto && fn) {
+        const uint32_t n_threads = (n_total >= 4194304 && n_tokens >= 64)
+            ? std::min<uint32_t>({ 4u, n_tokens / 16u, std::max(1u, std::thread::hardware_concurrency()) })
+            : 1u;
+        if (n_threads <= 1u) {
+            fn(0, n_tokens);
+        } else {
+            std::vector<std::thread> workers;
+            workers.reserve(n_threads - 1u);
+            const uint32_t chunk = (n_tokens + n_threads - 1u) / n_threads;
+            for (uint32_t t = 1; t < n_threads; ++t) {
+                const uint32_t beg = std::min(t * chunk, n_tokens);
+                const uint32_t end = std::min(beg + chunk, n_tokens);
+                if (beg < end) {
+                    workers.emplace_back(fn, beg, end);
+                }
+            }
+            fn(0, std::min(chunk, n_tokens));
+            for (auto & w : workers) {
+                w.join();
+            }
+        }
+    };
+
+    if (single_stream) {
+        thread_local std::vector<std::pair<int32_t, int64_t>> near_cells;
+        near_cells.clear();
+        const auto & cells = v_cells.at(st0);
+        const int64_t p_lo = pos_min - ext_i64;
+        const int64_t p_hi = pos_max;
+        for (int64_t j = 0; j < n_kv; ++j) {
+            if (!cells.is_empty(j)) {
+                const int64_t p0 = (int64_t) cells.pos_get(j);
+                if (p0 > p_lo && p0 <= p_hi) {
+                    near_cells.emplace_back((int32_t) j, p0);
+                }
+            }
+        }
+        const auto * near_ptr = near_cells.data();
+        const size_t near_len = near_cells.size();
+        run_parallel([&](uint32_t i_beg, uint32_t i_end) {
+            for (uint32_t i = i_beg; i < i_end; ++i) {
+                int32_t * row = data + (size_t) i * (size_t) n_kv;
+                std::fill_n(row, (size_t) n_kv, ext_i32);
+                const int64_t p = (int64_t) ubatch->pos[i];
+                for (size_t k = 0; k < near_len; ++k) {
+                    const int64_t d = p - near_ptr[k].second;
+                    if (d >= 0 && d < ext_i64) {
+                        row[near_ptr[k].first] = (int32_t) d;
+                    }
+                }
+            }
+        });
+    } else {
+        struct stream_near {
+            int64_t pos_min = std::numeric_limits<int64_t>::max();
+            int64_t pos_max = std::numeric_limits<int64_t>::min();
+            std::vector<std::pair<int32_t, int64_t>> near_cells;
+        };
+        std::unordered_map<uint32_t, stream_near> streams;
+        std::vector<const std::vector<std::pair<int32_t, int64_t>> *> row_near(n_tokens);
+        for (uint32_t i = 0; i < n_tokens; ++i) {
+            const uint32_t st = seq_to_stream.at(ubatch->seq_id[i][0]);
+            auto & sn = streams[st];
+            const int64_t p = (int64_t) ubatch->pos[i];
+            if (p < sn.pos_min) sn.pos_min = p;
+            if (p > sn.pos_max) sn.pos_max = p;
+            row_near[i] = &sn.near_cells;
+        }
+        for (auto & kv : streams) {
+            const auto & cells = v_cells.at(kv.first);
+            auto & sn = kv.second;
+            const int64_t p_lo = sn.pos_min - ext_i64;
+            const int64_t p_hi = sn.pos_max;
+            sn.near_cells.reserve((size_t) std::min<int64_t>(n_kv, (p_hi - p_lo + 16)));
+            for (int64_t j = 0; j < n_kv; ++j) {
+                if (!cells.is_empty(j)) {
+                    const int64_t p0 = (int64_t) cells.pos_get(j);
+                    if (p0 > p_lo && p0 <= p_hi) {
+                        sn.near_cells.emplace_back((int32_t) j, p0);
+                    }
+                }
+            }
+        }
+        run_parallel([&](uint32_t i_beg, uint32_t i_end) {
+            for (uint32_t i = i_beg; i < i_end; ++i) {
+                int32_t * row = data + (size_t) i * (size_t) n_kv;
+                std::fill_n(row, (size_t) n_kv, ext_i32);
+                const int64_t p = (int64_t) ubatch->pos[i];
+                for (const auto & cp : *row_near[i]) {
+                    const int64_t d = p - cp.second;
+                    if (d >= 0 && d < ext_i64) {
+                        row[cp.first] = (int32_t) d;
+                    }
+                }
+            }
+        });
+    }
+
+    if (!is_host) {
+        ggml_backend_tensor_set(dst, data, 0, ggml_nbytes(dst));
+    }
 }
 
 void llama_kv_cache::get_prev_tokens(const llama_ubatch & ubatch, uint32_t n, std::vector<llama_token> & res) const {

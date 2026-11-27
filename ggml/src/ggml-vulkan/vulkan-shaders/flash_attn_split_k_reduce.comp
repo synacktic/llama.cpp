@@ -20,6 +20,7 @@ layout (push_constant) uniform parameter {
 } p;
 
 shared float tmpsh[BLOCK_SIZE];
+shared float wsh[BLOCK_SIZE];
 
 void main() {
     // Each workgroup handles a row
@@ -56,12 +57,16 @@ void main() {
 
     barrier();
 
-    // Compute L based on m_max
+    // Compute L based on m_max, caching exp(m - m_max) in wsh[] when k_num <= BLOCK_SIZE to avoid recomputing exp() per d.
     float L = 0;
     for (uint k = 0; k + tid < k_num; k += BLOCK_SIZE) {
         float l = data_a[l_offset + (k + tid) * lm_stride];
         float m = data_a[m_offset + (k + tid) * lm_stride];
-        L += exp(m - m_max) * l;
+        float w = exp(m - m_max);
+        if (k == 0) {
+            wsh[tid] = w;
+        }
+        L += w * l;
     }
 
     // reduce across the workgroup
@@ -99,10 +104,19 @@ void main() {
     // Scale and sum the O contributions based on m_max and store the result to memory
     if (d < D) {
         float O = 0.0;
-        [[unroll]] for (uint k = 0; k < k_num; ++k) {
-            uint o_offset = D * p.ne1 * (k + p.k_num * (i2 + p.ne2 * i3)) + D * n + d;
-            float m = data_a[m_offset + k * lm_stride];
-            O += exp(m - m_max) * data_a[o_offset];
+        const uint o_stride = D * p.ne1;
+        uint o_offset = o_stride * (p.k_num * (i2 + p.ne2 * i3)) + D * n + d;
+        if (k_num <= BLOCK_SIZE) {
+            for (uint k = 0; k < k_num; ++k) {
+                O = fma(wsh[k], data_a[o_offset], O);
+                o_offset += o_stride;
+            }
+        } else {
+            for (uint k = 0; k < k_num; ++k) {
+                float m = data_a[m_offset + k * lm_stride];
+                O = fma(exp(m - m_max), data_a[o_offset], O);
+                o_offset += o_stride;
+            }
         }
         if (p.sinks != 0) {
             if (sink > m_max) {

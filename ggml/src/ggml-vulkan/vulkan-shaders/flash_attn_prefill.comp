@@ -619,12 +619,11 @@ void main() {
                     bidx_offset += step_p;
                 } else {
                     if (!all_masked) {
-                        // Burst-load all bin indices for this tile without branches so ANV pipelines all ivec4 loads,
-                        // spilling to this lane's dead P-shmem slice (zero extra GRFs) for the general gather fallback.
+                        // Burst-load all bin indices for this tile without branches or SLM spills;
+                        // the rare (<0.1%) general gather fallback re-reads data_biv4 hot from L1.
                         int b_first = 0;
                         bool tile_same = true;
                         bool tile_desc = true;
-                        const uint bish_base = psh_load_offset / 4u;
                         [[unroll]] for (uint idx = 0; idx < softmax_loops / 4; ++idx) {
                             const ivec4 bi4 = data_biv4[bidx_offset + idx];
                             if (idx == 0) {
@@ -633,7 +632,6 @@ void main() {
                             tile_same = tile_same && (bi4 == ivec4(b_first));
                             const int exp_b = b_first - int(4u * idx);
                             tile_desc = tile_desc && (bi4 == ivec4(exp_b, exp_b - 1, exp_b - 2, exp_b - 3));
-                            I32V4Poolsh.I32V4sh[bish_base + idx] = bi4;
                         }
                         if (subgroupAll(tile_same)) {
                             if (b_first != last_bin) {
@@ -668,7 +666,7 @@ void main() {
                                 }
                             } else {
                                 [[unroll]] for (uint idx = 0; idx < softmax_loops / 4u; ++idx) {
-                                    const ivec4 bi4 = I32V4Poolsh.I32V4sh[bish_base + idx];
+                                    const ivec4 bi4 = data_biv4[bidx_offset + idx];
                                     Pf[4u * idx + 0u] += (bi4.x == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.x)];
                                     Pf[4u * idx + 1u] += (bi4.y == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.y)];
                                     Pf[4u * idx + 2u] += (bi4.z == last_bin) ? last_bias : data_bt[bias_tbl_base + uint(bi4.z)];

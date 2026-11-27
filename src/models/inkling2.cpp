@@ -561,7 +561,13 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * rel_bias = folded() ? layer.attn_rel_bias : ggml_pad(ctx0, layer.attn_rel_bias, 0, 1, 0, 0);
         const float kq_scale = hparams.f_qk_clip*hparams.f_qk_clip/sqrtf(n_embd_head);
         if (cparams.flash_attn && !use_rel_mask) {
-            ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, Rcur); // [n_bins, n_head, n_tokens]
+            // Flatten [n_rel, n_head, n_tokens] -> 2D [n_rel, n_head * n_tokens] for one dense GEMM (avoids n=24 tile waste).
+            const bool flat_r = n_tokens > 1 && ggml_is_contiguous(Rcur);
+            ggml_tensor * R_mm  = flat_r ? ggml_reshape_2d(ctx0, Rcur, hparams.n_relative, n_head * n_tokens) : Rcur;
+            ggml_tensor * table = ggml_mul_mat(ctx0, rel_bias, R_mm); // [n_bins, n_head * n_tokens] or [n_bins, n_head, 1]
+            if (flat_r) {
+                table = ggml_reshape_3d(ctx0, table, table->ne[0], n_head, n_tokens);
+            }
             ggml_tensor * sinks_arg = n_tokens == 1
                 ? ggml_reshape_1d(ctx0, sinks, n_head)
                 : ggml_reshape_2d(ctx0, sinks, n_head, n_tokens);
