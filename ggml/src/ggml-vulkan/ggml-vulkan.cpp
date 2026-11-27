@@ -3414,6 +3414,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     } else if (device->vendor_id == VK_VENDOR_ID_INTEL) {
         rm_stdq = 2;
         rm_stdq_int = 2;
+        if (device->architecture == INTEL_XE2) {
+            // Xe2/Xe3: 2 rows/WG amortizes Q8_1 B loads & launch overhead while staying <= 128 GRFs.
+            rm_kq_int = 2;
+        }
     }
     const bool is_rdna3_or_4 = device->vendor_id == VK_VENDOR_ID_AMD && (device->architecture == AMD_RDNA3 || device->architecture == AMD_RDNA4);
     // RDNA3/4 and NVIDIA except pre-Turing: use 4 rows for MUL_MAT_ID MMVQ.
@@ -3424,7 +3428,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         }
         return is_rdna3_or_4 ? 4u : rows;
     };
-    uint32_t rm_iq = 2 * rm_kq;
+    // Xe2/Xe3: 4 rows/WG for IQ4_NL pushes GRFs to 198 (> 128 occupancy cliff); 2 rows stays <= 128 GRFs.
+    uint32_t rm_iq = (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE2) ? 2u : 2 * rm_kq;
     // top3-hillclimb experiment: env overrides for rows per workgroup
     if (const char * e = getenv("GGML_VK_RM_IQ")) { rm_iq = std::max(1, atoi(e)); }
     if (const char * e = getenv("GGML_VK_RM_KQ")) { rm_kq = std::max(1, atoi(e)); }
@@ -7747,6 +7752,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
     case VK_VENDOR_ID_INTEL:
         if (device->architecture == vk_device_architecture::INTEL_XE2) {
             if (src0_type == GGML_TYPE_Q2_0 || src0_type == GGML_TYPE_Q2_K || src0_type == GGML_TYPE_Q3_K || src0_type == GGML_TYPE_Q6_K) {
+                return true;
+            }
+            if ((src0_type == GGML_TYPE_Q4_K || src0_type == GGML_TYPE_Q5_K) &&
+                device->driver_id != vk::DriverId::eIntelProprietaryWindows && k >= 512) {
                 return true;
             }
         }

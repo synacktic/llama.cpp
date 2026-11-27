@@ -1876,6 +1876,14 @@ const int8_t kvalues_iq4nl_const[16] = {
     int8_t(1), int8_t(13), int8_t(25), int8_t(38), int8_t(53), int8_t(69), int8_t(89), int8_t(113)
 };
 
+// In-register 16-entry int8 lookup for kvalues_iq4nl_const (avoids SLM loads).
+int iq4nl_lut_i8(uint idx) {
+    const uint lo = ((idx & 4u) != 0u) ? 0xF6EADDCFu : 0xBFAD9881u;
+    const uint hi = ((idx & 4u) != 0u) ? 0x71594535u : 0x26190D01u;
+    const uint w  = ((idx & 8u) != 0u) ? hi : lo;
+    return bitfieldExtract(int(w), int((idx & 3u) << 3u), 8);
+}
+
 #ifdef KVALUES_IQ4NL_I8
 shared int8_t kvalues_iq4nl[16];
 #else

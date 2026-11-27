@@ -240,7 +240,24 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 #endif
 
 #if defined(DATA_A_Q3_K)
-// 2-byte loads for Q3_K blocks (110 bytes)
+// 32-bit aligned loads for Q3_K blocks (110 bytes, 2-byte aligned).
+// hmask (bytes 0..31) and qs (bytes 32..95) leave >= 14 bytes before block end,
+// so reading 5 u32 words (20 bytes) is always in bounds of the block.
+uvec4 load_q3k_u32x4(uint byte_off) {
+    const uint w = byte_off >> 2u;
+    const uint v0 = data_a_u32[w + 0u];
+    const uint v1 = data_a_u32[w + 1u];
+    const uint v2 = data_a_u32[w + 2u];
+    const uint v3 = data_a_u32[w + 3u];
+    const uint v4 = data_a_u32[w + 4u];
+    return ((byte_off & 2u) != 0u)
+        ? uvec4((v0 >> 16u) | (v1 << 16u),
+                (v1 >> 16u) | (v2 << 16u),
+                (v2 >> 16u) | (v3 << 16u),
+                (v3 >> 16u) | (v4 << 16u))
+        : uvec4(v0, v1, v2, v3);
+}
+
 i32vec4 repack4(uint ib, uint iqs) {
     const uint ib_k = ib / 8;
     const uint iqs_k = (ib % 8) * 8 + iqs;
@@ -249,23 +266,9 @@ i32vec4 repack4(uint ib, uint iqs) {
     const uint qs_shift = ((iqs_k % 32) / 8) * 2;
     const uint hm_shift = iqs_k / 8;
 
-    const uvec4 qs = uvec4( uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2    ]) |
-                           (uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 1]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 2]) |
-                           (uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 3]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 4]) |
-                           (uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 5]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 6]) |
-                           (uint32_t(data_a_packed16[ib_k].qs[qs_idx * 2 + 7]) << 16));
-
-    const uvec4 hmask = uvec4( uint32_t(data_a_packed16[ib_k].hmask[iqs * 2    ]) |
-                              (uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 1]) << 16),
-                               uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 2]) |
-                              (uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 3]) << 16),
-                               uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 4]) |
-                              (uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 5]) << 16),
-                               uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 6]) |
-                              (uint32_t(data_a_packed16[ib_k].hmask[iqs * 2 + 7]) << 16));
+    const uint base = ib_k * 110u;
+    const uvec4 qs    = load_q3k_u32x4(base + 32u + qs_idx * 4u);
+    const uvec4 hmask = load_q3k_u32x4(base + iqs * 4u);
 
     // bitwise OR to add 4 if hmask is set, subtract later
     const uint vals0 = ((    qs.x >> qs_shift) & 0x03030303) |
@@ -290,8 +293,13 @@ float get_d_scale(uint ib, uint iqs) {
     const uint iqs_k = (ib % 8) * 8 + iqs;
     const uint is = iqs_k / 4;
 
-    const int8_t scale = int8_t(((data_a[ib_k].scales[is % 8      ] >> (4 * (is / 8))) & 0x0F0F) |
-                               (((data_a[ib_k].scales[8 + (is % 4)] >> (2 * (is / 4))) & 0x0303) << 4));
+    const uint base = ib_k * 110u;
+    const uint bo0 = base + 96u + (is & 7u);
+    const uint bo1 = base + 104u + (is & 3u);
+    const uint s0 = (data_a_u32[bo0 >> 2u] >> ((bo0 & 3u) << 3u)) & 0xFFu;
+    const uint s1 = (data_a_u32[bo1 >> 2u] >> ((bo1 & 3u) << 3u)) & 0xFFu;
+    const int scale = int(((s0 >> (4u * (is >> 3u))) & 0xFu) |
+                         (((s1 >> (2u * (is >> 2u))) & 0x3u) << 4u));
     return float(data_a[ib_k].d) * float(scale - 32);
 }
 
@@ -381,7 +389,24 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
 #endif
 
 #if defined(DATA_A_Q6_K)
-// 2-byte loads for Q6_K blocks (210 bytes)
+// 32-bit aligned loads for Q6_K blocks (210 bytes, 2-byte aligned).
+// ql (bytes 0..127) and qh (bytes 128..191) leave >= 18 bytes before block end,
+// so reading 5 u32 words (20 bytes) is always in bounds of the block.
+uvec4 load_q6k_u32x4(uint byte_off) {
+    const uint w = byte_off >> 2u;
+    const uint v0 = data_a_u32[w + 0u];
+    const uint v1 = data_a_u32[w + 1u];
+    const uint v2 = data_a_u32[w + 2u];
+    const uint v3 = data_a_u32[w + 3u];
+    const uint v4 = data_a_u32[w + 4u];
+    return ((byte_off & 2u) != 0u)
+        ? uvec4((v0 >> 16u) | (v1 << 16u),
+                (v1 >> 16u) | (v2 << 16u),
+                (v2 >> 16u) | (v3 << 16u),
+                (v3 >> 16u) | (v4 << 16u))
+        : uvec4(v0, v1, v2, v3);
+}
+
 i32vec4 repack4(uint ib, uint iqs) {
     const uint ib_k = ib / 8;
     const uint iqs_k = (ib % 8) * 8 + iqs;
@@ -392,23 +417,9 @@ i32vec4 repack4(uint ib, uint iqs) {
     const uint qh_idx = (iqs_k / 32) * 8 + iqs;
     const uint qh_shift = ((iqs_k % 32) / 8) * 2;
 
-    const uvec4 ql = uvec4( uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2    ]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 1]) << 16),
-                            uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 2]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 3]) << 16),
-                            uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 4]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 5]) << 16),
-                            uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 6]) |
-                           (uint32_t(data_a_packed16[ib_k].ql[ql_idx * 2 + 7]) << 16));
-
-    const uvec4 qh = uvec4( uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2    ]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 1]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 2]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 3]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 4]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 5]) << 16),
-                            uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 6]) |
-                           (uint32_t(data_a_packed16[ib_k].qh[qh_idx * 2 + 7]) << 16));
+    const uint base = ib_k * 210u;
+    const uvec4 ql = load_q6k_u32x4(base + ql_idx * 4u);
+    const uvec4 qh = load_q6k_u32x4(base + 128u + qh_idx * 4u);
 
     const uint vals0 = (( ql.x >> ql_shift) & 0x0F0F0F0F) |
                        (((qh.x >> qh_shift) & 0x03030303) << 4);
@@ -430,7 +441,9 @@ i32vec4 repack4(uint ib, uint iqs) {
 float get_d_scale(uint ib, uint iqs) {
     const uint ib_k = ib / 8;
     const uint iqs_k = (ib % 8) * 8 + iqs;
-    return float(data_a[ib_k].d) * float(data_a[ib_k].scales[iqs_k / 4]);
+    const uint bo = ib_k * 210u + 192u + (iqs_k >> 2u);
+    const int sc = bitfieldExtract(int(data_a_u32[bo >> 2u]), int((bo & 3u) << 3u), 8);
+    return float(data_a[ib_k].d) * float(sc);
 }
 
 FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {

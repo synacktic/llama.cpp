@@ -18,6 +18,9 @@ layout (binding = 0) readonly buffer A_PACKED32 {A_TYPE_PACKED32 data_a_packed32
 #if defined(A_TYPE_PACKED64)
 layout (binding = 0) readonly buffer A_PACKED64 {A_TYPE_PACKED64 data_a_packed64[];};
 #endif
+#if defined(DATA_A_Q3_K) || defined(DATA_A_Q6_K)
+layout (binding = 0) readonly buffer A_U32 {uint data_a_u32[];};
+#endif
 
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 #ifdef B_TYPEV2
