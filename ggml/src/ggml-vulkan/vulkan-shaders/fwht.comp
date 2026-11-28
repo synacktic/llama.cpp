@@ -19,10 +19,14 @@ layout(push_constant) uniform parameter
     uint src_offset;
     uint dst_offset;
     float scale;
+    uint gate_offset;
 };
 
 layout(binding = 0, std430) readonly buffer A { A_TYPE data_a[]; };
 layout(binding = 1, std430) writeonly buffer D { float data_d[]; };
+#ifdef FWHT_SIGMOID_MUL
+layout(binding = 2, std430) readonly buffer G { float data_g[]; };
+#endif
 
 const uint EL_W = N / BLOCK_SIZE;
 
@@ -107,7 +111,12 @@ void main() {
 #endif
             [[unroll]]
             for (uint i = 0; i < EL_W; ++i) {
-                data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = reg[i];
+                float out_v = reg[i];
+#ifdef FWHT_SIGMOID_MUL
+                const float g = data_g[gate_offset + row_offset + i * BLOCK_SIZE + tid];
+                out_v *= 1.0f / (1.0f + exp(-g));
+#endif
+                data_d[dst_offset + row_offset + i * BLOCK_SIZE + tid] = out_v;
             }
 #ifdef FWHT_SHMEM
         }

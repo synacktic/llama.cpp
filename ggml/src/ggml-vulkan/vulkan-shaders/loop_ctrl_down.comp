@@ -6,6 +6,12 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : enable
 
+// Fused CONCAT + RMS_NORM + F16 GEMV for inkling2 loop controller down-projection.
+// Each 128-thread WG computes ROWS_PER_WG=4 output rows while loading cur & msg once
+// and computing their RMS norms once (4x less cur/msg traffic, 4x weight-read ILP).
+
+#define ROWS_PER_WG 4u
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter {
@@ -28,50 +34,84 @@ layout(binding = 1, std430) readonly buffer M { vec4 data_msg[]; };
 layout(binding = 2, std430) readonly buffer W { f16vec4 data_w[]; };
 layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
 
-shared vec4 sh[16];
+shared vec2 sh_ss[16];
+shared vec2 sh_d[ROWS_PER_WG][16];
 
 void main() {
-    const uint row = gl_WorkGroupID.x;
-    const uint t   = gl_WorkGroupID.y;
-    const uint tid = gl_LocalInvocationID.x;
-    if (row >= p.m || t >= p.T) {
+    const uint row0 = gl_WorkGroupID.x * ROWS_PER_WG;
+    const uint t    = gl_WorkGroupID.y;
+    const uint tid  = gl_LocalInvocationID.x;
+    if (row0 >= p.m || t >= p.T) {
         return;
     }
 
+    const uint nr       = min(ROWS_PER_WG, p.m - row0);
     const uint n4       = p.n_embd >> 2u;
     const uint cur_base = p.cur_off + t * p.cur_nb1;
     const uint msg_base = p.msg_off + t * p.msg_nb1;
-    const uint w_base   = p.w_off + row * p.w_nb1;
+    const uint w_base   = p.w_off + row0 * p.w_nb1;
 
     float ss0 = 0.0f;
     float ss1 = 0.0f;
-    float d0  = 0.0f;
-    float d1  = 0.0f;
-
-    for (uint i = tid; i < n4; i += 128u) {
-        const vec4 cv = data_cur[cur_base + i];
-        const vec4 mv = data_msg[msg_base + i];
-        const vec4 w0 = vec4(data_w[w_base + i]);
-        const vec4 w1 = vec4(data_w[w_base + n4 + i]);
-        ss0 += dot(cv, cv);
-        ss1 += dot(mv, mv);
-        d0  += dot(w0, cv);
-        d1  += dot(w1, mv);
+    float d0[ROWS_PER_WG];
+    float d1[ROWS_PER_WG];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+        d0[r] = 0.0f;
+        d1[r] = 0.0f;
     }
 
-    const vec4 acc = vec4(subgroupAdd(ss0), subgroupAdd(ss1), subgroupAdd(d0), subgroupAdd(d1));
-    if (subgroupElect()) {
-        sh[gl_SubgroupID] = acc;
+    if (nr == ROWS_PER_WG) {
+        for (uint i = tid; i < n4; i += 128u) {
+            const vec4 cv = data_cur[cur_base + i];
+            const vec4 mv = data_msg[msg_base + i];
+            ss0 += dot(cv, cv);
+            ss1 += dot(mv, mv);
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+                const uint wr = w_base + r * p.w_nb1;
+                d0[r] += dot(vec4(data_w[wr + i]), cv);
+                d1[r] += dot(vec4(data_w[wr + n4 + i]), mv);
+            }
+        }
+    } else {
+        for (uint i = tid; i < n4; i += 128u) {
+            const vec4 cv = data_cur[cur_base + i];
+            const vec4 mv = data_msg[msg_base + i];
+            ss0 += dot(cv, cv);
+            ss1 += dot(mv, mv);
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+                if (r < nr) {
+                    const uint wr = w_base + r * p.w_nb1;
+                    d0[r] += dot(vec4(data_w[wr + i]), cv);
+                    d1[r] += dot(vec4(data_w[wr + n4 + i]), mv);
+                }
+            }
+        }
+    }
+
+    const vec2 sg_ss = vec2(subgroupAdd(ss0), subgroupAdd(ss1));
+    const uint sg    = gl_SubgroupID;
+    const bool elect = subgroupElect();
+    if (elect) {
+        sh_ss[sg] = sg_ss;
+    }
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_WG; ++r) {
+        const vec2 sg_dr = vec2(subgroupAdd(d0[r]), subgroupAdd(d1[r]));
+        if (elect) {
+            sh_d[r][sg] = sg_dr;
+        }
     }
     barrier();
 
-    if (tid == 0u) {
-        vec4 tot = vec4(0.0f);
-        for (uint i = 0u; i < gl_NumSubgroups; ++i) {
-            tot += sh[i];
+    if (tid < nr) {
+        vec2 tot_ss = vec2(0.0f);
+        vec2 tot_d  = vec2(0.0f);
+        const uint nsg = gl_NumSubgroups;
+        for (uint i = 0u; i < nsg; ++i) {
+            tot_ss += sh_ss[i];
+            tot_d  += sh_d[tid][i];
         }
-        const float inv0 = inversesqrt(tot.x / float(p.n_embd) + p.eps);
-        const float inv1 = inversesqrt(tot.y / float(p.n_embd) + p.eps);
-        data_d[p.d_off + t * p.d_nb1 + row] = tot.z * inv0 + tot.w * inv1;
+        const float inv0 = inversesqrt(tot_ss.x / float(p.n_embd) + p.eps);
+        const float inv1 = inversesqrt(tot_ss.y / float(p.n_embd) + p.eps);
+        data_d[p.d_off + t * p.d_nb1 + row0 + tid] = tot_d.x * inv0 + tot_d.y * inv1;
     }
 }

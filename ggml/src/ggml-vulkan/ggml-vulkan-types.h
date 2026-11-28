@@ -1024,6 +1024,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_cross_entropy_loss_f32, pipeline_cross_entropy_loss_f32_wg512;
     vk_pipeline pipeline_cross_entropy_loss_back_f32, pipeline_cross_entropy_loss_back_f32_wg512;
     vk_pipeline pipeline_fwht_f32[num_fwht_pipelines];
+    vk_pipeline pipeline_fwht_sigmoid_mul_f32[num_fwht_pipelines];
     vk_pipeline pipeline_fwht_f16[num_fwht_pipelines];
     uint32_t    fwht_rows_per_wg[num_fwht_pipelines] = {};
     vk_pipeline pipeline_cumsum_f32;
@@ -1039,6 +1040,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_post_f32;
     vk_pipeline pipeline_depth_mix_f32;
     vk_pipeline pipeline_depth_mix_batch_f32;
+    vk_pipeline pipeline_depth_mix_norm_mul_f32;
+    vk_pipeline pipeline_depth_mix_norm_mul_batch_f32;
+    uint32_t    depth_mix_block = 0;
+    uint32_t    depth_mix_batch_block = 0;
     vk_pipeline pipeline_conv_step_f32;
     vk_pipeline pipeline_loop_ctrl_down_f16;
     vk_pipeline pipeline_loop_ctrl_gain_mix_f16;
@@ -1432,6 +1437,10 @@ struct ggml_backend_vk_context {
     bool fused_multi_add_rms_write_add {};
     bool fused_rms_norm_mul_silu_mul {};
     bool fused_add_softplus_mul {};
+    bool fused_depth_mix_norm_mul {};
+    bool fused_norm_fwht {};
+    bool fused_fwht_sigmoid_mul {};
+    uint32_t fused_fwht_n {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     struct gdn_fused_inputs {

@@ -6,6 +6,12 @@
 #extension GL_KHR_shader_subgroup_arithmetic : require
 #extension GL_EXT_control_flow_attributes : enable
 
+// Fused F16 GEMV + TANH + residual gain/forget mix for inkling2 loop controllers.
+// Each subgroup processes ROWS_PER_SG=4 consecutive output channels while reusing g in registers,
+// giving 4x weight-read ILP, 4-way parallel tanh, and coalesced 16B stores.
+
+#define ROWS_PER_SG 4u
+
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(push_constant) uniform parameter {
@@ -31,33 +37,70 @@ layout(binding = 3, std430) readonly buffer M { float data_msg[]; };
 layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
 
 void main() {
-    const uint j = gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID;
-    const uint t = gl_WorkGroupID.y;
-    if (j >= p.n_embd || t >= p.T) {
+    const uint j0 = (gl_WorkGroupID.x * gl_NumSubgroups + gl_SubgroupID) * ROWS_PER_SG;
+    const uint t  = gl_WorkGroupID.y;
+    if (j0 >= p.n_embd || t >= p.T) {
         return;
     }
 
-    const uint lane    = gl_SubgroupInvocationID;
-    const uint sg_sz   = gl_SubgroupSize;
-    const uint k4      = p.k >> 2u;
-    const uint g_base  = p.g_off + t * p.g_nb1;
-    const uint w0_base = p.w_off + j * p.w_nb1;
-    const uint w1_base = p.w_off + (j + p.n_embd) * p.w_nb1;
+    const uint lane   = gl_SubgroupInvocationID;
+    const uint sg_sz  = gl_SubgroupSize;
+    const uint k4     = p.k >> 2u;
+    const uint g_base = p.g_off + t * p.g_nb1;
+    const uint nr     = min(ROWS_PER_SG, p.n_embd - j0);
 
-    float d0 = 0.0f;
-    float d1 = 0.0f;
-    for (uint i = lane; i < k4; i += sg_sz) {
-        const vec4 g = data_g[g_base + i];
-        d0 += dot(vec4(data_w[w0_base + i]), g);
-        d1 += dot(vec4(data_w[w1_base + i]), g);
+    float d0[ROWS_PER_SG];
+    float d1[ROWS_PER_SG];
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        d0[r] = 0.0f;
+        d1[r] = 0.0f;
     }
 
-    d0 = subgroupAdd(d0);
-    d1 = subgroupAdd(d1);
+    if (k4 <= sg_sz && nr == ROWS_PER_SG) {
+        if (lane < k4) {
+            const vec4 g = data_g[g_base + lane];
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+                const uint w0_base = p.w_off + (j0 + r) * p.w_nb1;
+                const uint w1_base = p.w_off + (j0 + r + p.n_embd) * p.w_nb1;
+                d0[r] = dot(vec4(data_w[w0_base + lane]), g);
+                d1[r] = dot(vec4(data_w[w1_base + lane]), g);
+            }
+        }
+    } else if (nr == ROWS_PER_SG) {
+        for (uint i = lane; i < k4; i += sg_sz) {
+            const vec4 g = data_g[g_base + i];
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+                const uint w0_base = p.w_off + (j0 + r) * p.w_nb1;
+                const uint w1_base = p.w_off + (j0 + r + p.n_embd) * p.w_nb1;
+                d0[r] += dot(vec4(data_w[w0_base + i]), g);
+                d1[r] += dot(vec4(data_w[w1_base + i]), g);
+            }
+        }
+    } else {
+        for (uint i = lane; i < k4; i += sg_sz) {
+            const vec4 g = data_g[g_base + i];
+            [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+                if (r < nr) {
+                    const uint w0_base = p.w_off + (j0 + r) * p.w_nb1;
+                    const uint w1_base = p.w_off + (j0 + r + p.n_embd) * p.w_nb1;
+                    d0[r] += dot(vec4(data_w[w0_base + i]), g);
+                    d1[r] += dot(vec4(data_w[w1_base + i]), g);
+                }
+            }
+        }
+    }
 
-    if (lane == 0u) {
+    [[unroll]] for (uint r = 0u; r < ROWS_PER_SG; ++r) {
+        d0[r] = subgroupAdd(d0[r]);
+        d1[r] = subgroupAdd(d1[r]);
+    }
+
+    if (lane < nr) {
+        const float v0 = (lane == 0u) ? d0[0] : (lane == 1u) ? d0[1] : (lane == 2u) ? d0[2] : d0[3];
+        const float v1 = (lane == 0u) ? d1[0] : (lane == 1u) ? d1[1] : (lane == 2u) ? d1[2] : d1[3];
+        const uint j = j0 + lane;
         const float c = data_cur[p.cur_off + t * p.cur_nb1 + j];
         const float m = data_msg[p.msg_off + t * p.msg_nb1 + j];
-        data_d[p.d_off + t * p.d_nb1 + j] = (c + tanh(d0) * c) + tanh(d1) * m;
+        data_d[p.d_off + t * p.d_nb1 + j] = (c + tanh(v0) * c) + tanh(v1) * m;
     }
 }

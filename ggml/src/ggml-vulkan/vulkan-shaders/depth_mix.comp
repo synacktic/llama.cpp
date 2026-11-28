@@ -29,6 +29,8 @@ layout(push_constant) uniform parameter
     uint c_offset; uint q_offset; uint s_offset; uint d_offset;
     float eps; float scale;
     uint vec4_ok; // every offset, stride and n a multiple of 4: vec4 loads
+    uint w_offset;
+    float norm_eps;
 };
 
 layout(binding = 0, std430) readonly buffer C { float data_c[]; };
@@ -39,6 +41,9 @@ layout(binding = 0, std430) readonly buffer C4 { vec4 data_c4[]; };
 layout(binding = 1, std430) readonly buffer Q4 { vec4 data_q4[]; };
 layout(binding = 2, std430) readonly buffer S4 { vec4 data_s4[]; };
 layout(binding = 3, std430) writeonly buffer D4 { vec4 data_d4[]; };
+#ifdef DEPTH_MIX_NORM_MUL
+layout(binding = 4, std430) readonly buffer W4 { vec4 data_w4[]; };
+#endif
 
 // slot 0: sum of squares, slot 1 + j*MAX_Q + q: dot of state j (j == k: raw cur) with query q
 shared float red[1 + MAX_S*MAX_Q][MAX_SG];
@@ -166,6 +171,53 @@ void main() {
     barrier();
 
     const float r = rsh;
+#ifdef DEPTH_MIX_NORM_MUL
+    {
+        // Fused nq==1 vec4 output + RMS_NORM + MUL(w) for n <= 8 * BLOCK_SIZE (e.g. 2304 on inkling2).
+        const uint n4 = n >> 2;
+        const uint d4 = (d_offset + t * nb_d1) >> 2;
+        const uint w4 = w_offset >> 2;
+        const float wk = wsh[k * MAX_Q];
+
+        vec4 o0 = vec4(0.0f);
+        if (tid < n4) {
+            o0 = wk * (data_c4[(cb >> 2) + tid] * r);
+            [[unroll]] for (uint j = 0; j < MAX_S - 1; ++j) {
+                if (j < k) {
+                    o0 += wsh[j * MAX_Q] * data_s4[((sb + j * nb_s1) >> 2) + tid];
+                }
+            }
+        }
+        const uint e1 = tid + BLOCK_SIZE;
+        vec4 o1 = vec4(0.0f);
+        if (e1 < n4) {
+            o1 = wk * (data_c4[(cb >> 2) + e1] * r);
+            [[unroll]] for (uint j = 0; j < MAX_S - 1; ++j) {
+                if (j < k) {
+                    o1 += wsh[j * MAX_Q] * data_s4[((sb + j * nb_s1) >> 2) + e1];
+                }
+            }
+        }
+
+        const float ss_out = subgroupAdd(dot(o0, o0) + dot(o1, o1));
+        if (lead) {
+            red[0][sg] = ss_out;
+        }
+        barrier();
+        float tot = 0.0f;
+        for (uint g = 0; g < nsg; ++g) {
+            tot += red[0][g];
+        }
+        const float nscale = inversesqrt(tot / float(n) + norm_eps);
+        if (tid < n4) {
+            data_d4[d4 + tid] = (o0 * nscale) * data_w4[w4 + tid];
+        }
+        if (e1 < n4) {
+            data_d4[d4 + e1] = (o1 * nscale) * data_w4[w4 + e1];
+        }
+        return;
+    }
+#endif
     if (vec4_ok != 0) {
         const uint n4 = n >> 2;
         for (uint e4 = tid; e4 < n4; e4 += BLOCK_SIZE) {

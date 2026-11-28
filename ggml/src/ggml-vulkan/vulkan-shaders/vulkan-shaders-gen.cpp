@@ -1117,6 +1117,8 @@ void process_shaders() {
     string_to_spv("cross_entropy_loss_back_f32", "cross_entropy_loss_back.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"B_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("fwht_f32", "fwht.comp", {{"A_TYPE", "float"}});
     string_to_spv("fwht_shmem_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}});
+    string_to_spv("fwht_sigmoid_mul_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SIGMOID_MUL", "1"}});
+    string_to_spv("fwht_shmem_sigmoid_mul_f32", "fwht.comp", {{"A_TYPE", "float"}, {"FWHT_SHMEM", "1"}, {"FWHT_SIGMOID_MUL", "1"}});
     string_to_spv("fwht_f16", "fwht.comp", {{"A_TYPE", "float16_t"}});
     string_to_spv("fwht_shmem_f16", "fwht.comp", {{"A_TYPE", "float16_t"}, {"FWHT_SHMEM", "1"}});
     string_to_spv("count_equal_i32", "count_equal.comp", merge_maps(base_dict, {{"A_TYPE", "int"}, {"B_TYPE", "int"}, {"D_TYPE", "int"}}));
@@ -1124,6 +1126,7 @@ void process_shaders() {
     string_to_spv("dsv4_hc_pre_f32",  "dsv4_hc_pre.comp",  {});
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("depth_mix_f32", "depth_mix.comp", {});
+    string_to_spv("depth_mix_norm_mul_f32", "depth_mix.comp", {{"DEPTH_MIX_NORM_MUL", "1"}});
     string_to_spv("conv_step_f32", "conv_step.comp", {});
     string_to_spv("loop_ctrl_down_f16", "loop_ctrl_down.comp", {});
     string_to_spv("loop_ctrl_gain_mix_f16", "loop_ctrl_gain_mix.comp", {});

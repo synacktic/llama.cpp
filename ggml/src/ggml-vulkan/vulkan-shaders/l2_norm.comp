@@ -4,6 +4,7 @@
 #extension GL_EXT_control_flow_attributes : enable
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 #define BLOCK_SIZE 64
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
@@ -16,12 +17,43 @@ layout(push_constant) uniform parameter {
     uint d_nb01; uint d_nb02; uint d_nb03;
     uint a_off; uint b_off; uint c_off; uint d_off;
     float eps;
+    uint fwht_n; // 0 = none, 64 or 128 = fused Hadamard FWHT on 128-elem row
 } p;
 
 layout(binding = 0, std430) readonly buffer A4 { vec4 data_a4[]; };
 layout(binding = 1, std430) readonly buffer B4 { vec4 data_b4[]; };
 layout(binding = 2, std430) readonly buffer C  { float data_c[]; };
 layout(binding = 3, std430) writeonly buffer D4 { vec4 data_d4[]; };
+
+void fwht_vec4_128(inout vec4 v0, inout vec4 v1, uint fwht_n, uint lane, uint sg_sz) {
+    v0 = vec4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+    v0 = vec4(v0.x + v0.z, v0.y + v0.w, v0.x - v0.z, v0.y - v0.w);
+    if (sg_sz == 16u) {
+        v1 = vec4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+        v1 = vec4(v1.x + v1.z, v1.y + v1.w, v1.x - v1.z, v1.y - v1.w);
+        [[unroll]] for (uint h = 1u; h < 16u; h <<= 1u) {
+            const vec4 o0 = subgroupShuffleXor(v0, h);
+            v0 = ((lane & h) == 0u) ? (v0 + o0) : (o0 - v0);
+            const vec4 o1 = subgroupShuffleXor(v1, h);
+            v1 = ((lane & h) == 0u) ? (v1 + o1) : (o1 - v1);
+        }
+        if (fwht_n == 128u) {
+            const vec4 a = v0 + v1;
+            const vec4 b = v0 - v1;
+            v0 = a;
+            v1 = b;
+        }
+    } else if (sg_sz == 32u) {
+        [[unroll]] for (uint h = 1u; h < 16u; h <<= 1u) {
+            const vec4 o0 = subgroupShuffleXor(v0, h);
+            v0 = ((lane & h) == 0u) ? (v0 + o0) : (o0 - v0);
+        }
+        if (fwht_n == 128u) {
+            const vec4 o0 = subgroupShuffleXor(v0, 16u);
+            v0 = ((lane & 16u) == 0u) ? (v0 + o0) : (o0 - v0);
+        }
+    }
+}
 
 void main() {
     const uint wg_idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
@@ -42,15 +74,23 @@ void main() {
     const float post = (p.has_post_mul != 0u) ? data_c[p.c_off + (i2 % p.c_ne02) * p.c_nb02] : 1.0f;
 
     if (n4 <= 2u * sg_sz) {
-        const vec4 v0 = (lane < n4) ? (data_a4[a4 + lane] * data_b4[b4 + lane]) : vec4(0.0f);
-        const vec4 v1 = (lane + sg_sz < n4) ? (data_a4[a4 + lane + sg_sz] * data_b4[b4 + lane + sg_sz]) : vec4(0.0f);
+        vec4 v0 = (lane < n4) ? (data_a4[a4 + lane] * data_b4[b4 + lane]) : vec4(0.0f);
+        vec4 v1 = (lane + sg_sz < n4) ? (data_a4[a4 + lane + sg_sz] * data_b4[b4 + lane + sg_sz]) : vec4(0.0f);
         const float ss = subgroupAdd(dot(v0, v0) + dot(v1, v1));
-        const float scale = post / max(sqrt(ss), p.eps);
+        float scale = post / max(sqrt(ss), p.eps);
+        if (p.fwht_n != 0u) {
+            scale *= inversesqrt(float(p.fwht_n));
+        }
+        v0 *= scale;
+        v1 *= scale;
+        if (p.fwht_n != 0u) {
+            fwht_vec4_128(v0, v1, p.fwht_n, lane, sg_sz);
+        }
         if (lane < n4) {
-            data_d4[d4 + lane] = v0 * scale;
+            data_d4[d4 + lane] = v0;
         }
         if (lane + sg_sz < n4) {
-            data_d4[d4 + lane + sg_sz] = v1 * scale;
+            data_d4[d4 + lane + sg_sz] = v1;
         }
     } else {
         float ss = 0.0f;
@@ -74,12 +114,43 @@ void main() {
 #ifdef SUBGROUP_PER_ROW
 #extension GL_KHR_shader_subgroup_basic : require
 #extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 
 #define BLOCK_SIZE 64
 layout(local_size_x = BLOCK_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 layout(binding = 0) readonly buffer A4 { vec4 data_a4[]; };
 layout(binding = 1) writeonly buffer D4 { vec4 data_d4[]; };
+
+void fwht_vec4_128_sg(inout vec4 v0, inout vec4 v1, uint fwht_n, uint lane, uint sg_sz) {
+    v0 = vec4(v0.x + v0.y, v0.x - v0.y, v0.z + v0.w, v0.z - v0.w);
+    v0 = vec4(v0.x + v0.z, v0.y + v0.w, v0.x - v0.z, v0.y - v0.w);
+    if (sg_sz == 16u) {
+        v1 = vec4(v1.x + v1.y, v1.x - v1.y, v1.z + v1.w, v1.z - v1.w);
+        v1 = vec4(v1.x + v1.z, v1.y + v1.w, v1.x - v1.z, v1.y - v1.w);
+        [[unroll]] for (uint h = 1u; h < 16u; h <<= 1u) {
+            const vec4 o0 = subgroupShuffleXor(v0, h);
+            v0 = ((lane & h) == 0u) ? (v0 + o0) : (o0 - v0);
+            const vec4 o1 = subgroupShuffleXor(v1, h);
+            v1 = ((lane & h) == 0u) ? (v1 + o1) : (o1 - v1);
+        }
+        if (fwht_n == 128u) {
+            const vec4 a = v0 + v1;
+            const vec4 b = v0 - v1;
+            v0 = a;
+            v1 = b;
+        }
+    } else if (sg_sz == 32u) {
+        [[unroll]] for (uint h = 1u; h < 16u; h <<= 1u) {
+            const vec4 o0 = subgroupShuffleXor(v0, h);
+            v0 = ((lane & h) == 0u) ? (v0 + o0) : (o0 - v0);
+        }
+        if (fwht_n == 128u) {
+            const vec4 o0 = subgroupShuffleXor(v0, 16u);
+            v0 = ((lane & 16u) == 0u) ? (v0 + o0) : (o0 - v0);
+        }
+    }
+}
 
 void main() {
     const uint wg_idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
@@ -90,8 +161,10 @@ void main() {
     const uint sg_sz = gl_SubgroupSize;
     const uint a_base = get_aoffset() + src0_idx(row * p.ne00);
     const uint d_base = get_doffset() + dst_idx(row * p.ne10);
+    const uint fwht_n = uint(p.param2);
+    const bool is_rms = p.param3 != 0.0f;
 
-    if (p.ne00 <= sg_sz) {
+    if (p.ne00 <= sg_sz && fwht_n == 0u && !is_rms) {
         const float xi = (lane < p.ne00) ? float(data_a[a_base + lane * p.nb00]) : 0.0f;
         const float ss = subgroupAdd(xi * xi);
         const float scale = 1.0f / max(sqrt(ss), p.param1);
@@ -106,15 +179,23 @@ void main() {
         const uint a4 = a_base >> 2u;
         const uint d4 = d_base >> 2u;
         if (n4 <= 2u * sg_sz) {
-            const vec4 v0 = (lane < n4) ? data_a4[a4 + lane] : vec4(0.0f);
-            const vec4 v1 = (lane + sg_sz < n4) ? data_a4[a4 + lane + sg_sz] : vec4(0.0f);
+            vec4 v0 = (lane < n4) ? data_a4[a4 + lane] : vec4(0.0f);
+            vec4 v1 = (lane + sg_sz < n4) ? data_a4[a4 + lane + sg_sz] : vec4(0.0f);
             const float ss = subgroupAdd(dot(v0, v0) + dot(v1, v1));
-            const float scale = 1.0f / max(sqrt(ss), p.param1);
+            float scale = is_rms ? inversesqrt(ss / float(p.ne00) + p.param1) : (1.0f / max(sqrt(ss), p.param1));
+            if (fwht_n != 0u) {
+                scale *= inversesqrt(float(fwht_n));
+            }
+            v0 *= scale;
+            v1 *= scale;
+            if (fwht_n != 0u) {
+                fwht_vec4_128_sg(v0, v1, fwht_n, lane, sg_sz);
+            }
             if (lane < n4) {
-                data_d4[d4 + lane] = v0 * scale;
+                data_d4[d4 + lane] = v0;
             }
             if (lane + sg_sz < n4) {
-                data_d4[d4 + lane + sg_sz] = v1 * scale;
+                data_d4[d4 + lane + sg_sz] = v1;
             }
         } else {
             float ss = 0.0f;
@@ -123,7 +204,7 @@ void main() {
                 ss += dot(v, v);
             }
             ss = subgroupAdd(ss);
-            const float scale = 1.0f / max(sqrt(ss), p.param1);
+            const float scale = is_rms ? inversesqrt(ss / float(p.ne00) + p.param1) : (1.0f / max(sqrt(ss), p.param1));
             for (uint i = lane; i < n4; i += sg_sz) {
                 data_d4[d4 + i] = data_a4[a4 + i] * scale;
             }

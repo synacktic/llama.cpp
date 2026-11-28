@@ -221,6 +221,7 @@ struct vk_op_fwht_push_constants {
     uint32_t src_offset;
     uint32_t dst_offset;
     float scale;
+    uint32_t gate_offset;
 };
 
 struct vk_op_dsv4_hc_comb_push_constants {
@@ -285,6 +286,8 @@ struct vk_op_depth_mix_push_constants {
     uint32_t c_offset; uint32_t q_offset; uint32_t s_offset; uint32_t d_offset;
     float eps; float scale;
     uint32_t vec4_ok;
+    uint32_t w_offset;
+    float norm_eps;
 };
 
 struct vk_op_conv_step_push_constants {
@@ -307,6 +310,7 @@ struct vk_op_mul_l2_norm_push_constants {
     uint32_t d_nb01; uint32_t d_nb02; uint32_t d_nb03;
     uint32_t a_off; uint32_t b_off; uint32_t c_off; uint32_t d_off;
     float eps;
+    uint32_t fwht_n;
 };
 
 struct vk_op_loop_ctrl_down_push_constants {
