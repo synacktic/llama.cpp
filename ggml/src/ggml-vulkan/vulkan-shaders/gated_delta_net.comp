@@ -51,6 +51,7 @@ layout(push_constant) uniform Parameters {
     uint spk1, spk2, spk3;
     uint spv1, spv2, spv3;
     uint spg1, spg2, spg3;
+    float qk_norm_eps;
 };
 
 layout(binding = 0) readonly  buffer QBuf     { FLOAT_TYPE data_q[];     };
@@ -123,7 +124,11 @@ void main() {
     const uint lane = gl_SubgroupInvocationID % LANES_PER_COLUMN;
     const uint col = (gl_WorkGroupID.z * NSG + gl_SubgroupID) * COLS_PER_WG + (gl_SubgroupInvocationID / LANES_PER_COLUMN);
 
-    const uint neq1_val = neq1 & 0x7FFFFFFFu;
+    const uint neq1_val = neq1 & 0x07FFFFFFu;
+    const bool norm_q   = (neq1 & 0x40000000u) != 0u;
+    const bool norm_k   = (neq1 & 0x20000000u) != 0u;
+    const bool sig_beta = (neq1 & 0x10000000u) != 0u;
+    const bool beta_i2  = (neq1 & 0x08000000u) != 0u;
     const uint iq1 = ((neq1 & 0x80000000u) != 0u) ? (head_id / (H / neq1_val)) : (head_id % neq1_val);
     const uint iq3 = seq_id / rq3;
 
@@ -204,7 +209,13 @@ void main() {
         const uint k_off = iq3 * sk3 + t * sk2 + iq1 * sk1;
         const uint v_off = seq_id * sv3 + t * sv2 + head_id * sv1;
         const uint gb_off = seq_id * sb3 + t * sb2 + head_id * sb1;
-        const FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[gb_off]);
+        const uint b_off = beta_i2
+            ? (seq_id * (2u * sb3) + t * (2u * sb2) + (head_id >> 1u) * 4u + (head_id & 1u))
+            : gb_off;
+        FLOAT_TYPE beta_val = FLOAT_TYPE(data_beta[b_off]);
+        if (sig_beta) {
+            beta_val = FLOAT_TYPE(1.0) / (FLOAT_TYPE(1.0) + exp(-beta_val));
+        }
 
         FLOAT_TYPE k_reg[ROWS_PER_LANE];
         FLOAT_TYPE q_reg[ROWS_PER_LANE];
@@ -212,6 +223,27 @@ void main() {
             const uint i = row_index(r, lane);
             k_reg[r] = FLOAT_TYPE(data_k[k_off + i]);
             q_reg[r] = FLOAT_TYPE(data_q[q_off + i]);
+        }
+
+        if (norm_q) {
+            FLOAT_TYPE q_ss = 0.0;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                q_ss += q_reg[r] * q_reg[r];
+            }
+            const FLOAT_TYPE q_inv = inversesqrt(reduce_partial(q_ss) / FLOAT_TYPE(S_V) + FLOAT_TYPE(qk_norm_eps)) * FLOAT_TYPE(scale);
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                q_reg[r] *= q_inv;
+            }
+        }
+        if (norm_k) {
+            FLOAT_TYPE k_ss = 0.0;
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                k_ss += k_reg[r] * k_reg[r];
+            }
+            const FLOAT_TYPE k_inv = inversesqrt(reduce_partial(k_ss) / FLOAT_TYPE(S_V) + FLOAT_TYPE(qk_norm_eps)) * FLOAT_TYPE(scale);
+            [[unroll]] for (uint r = 0; r < ROWS_PER_LANE; r++) {
+                k_reg[r] *= k_inv;
+            }
         }
 
         FLOAT_TYPE g_exp[ROWS_PER_LANE];

@@ -976,6 +976,10 @@ struct vk_device_struct {
     vk_pipeline pipeline_l2_norm_sg_f32;
     vk_pipeline pipeline_l2_norm_sg_mul_f32;
     uint32_t l2_norm_sg_rows_per_wg = 0;
+    vk_pipeline pipeline_rms_norm_mul_silu_mul_f32;
+    uint32_t rms_norm_mul_silu_mul_sg_size = 0;
+    uint32_t rms_norm_mul_silu_mul_rows_per_wg = 0;
+    vk_pipeline pipeline_add_softplus_mul_f32;
 
     // [src/dst 0=fp32,1=fp16,2=bf16]
     vk_pipeline pipeline_unary[GGML_UNARY_OP_COUNT][3];
@@ -1426,7 +1430,19 @@ struct ggml_backend_vk_context {
     bool fused_conv_step_add {};
     bool fused_multi_add_rms_norm_mul {};
     bool fused_multi_add_rms_write_add {};
+    bool fused_rms_norm_mul_silu_mul {};
+    bool fused_add_softplus_mul {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
+
+    struct gdn_fused_inputs {
+        const ggml_tensor * q_raw    = nullptr;
+        const ggml_tensor * k_raw    = nullptr;
+        const ggml_tensor * beta_raw = nullptr;
+        bool beta_interleaved_2      = false;
+        float qk_norm_eps            = 0.0f;
+    };
+    std::vector<uint8_t> gdn_skip_nodes;
+    std::unordered_map<int, gdn_fused_inputs> gdn_fused_map;
 
     // for GGML_VK_PERF_LOGGER
     std::unique_ptr<vk_perf_logger> perf_logger;

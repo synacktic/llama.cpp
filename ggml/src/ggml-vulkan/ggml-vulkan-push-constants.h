@@ -901,6 +901,28 @@ struct vk_op_gated_delta_net_push_constants {
     uint32_t spk1, spk2, spk3; // replay: pend_k, pend_v and pend_gb strides in floats
     uint32_t spv1, spv2, spv3;
     uint32_t spg1, spg2, spg3;
+    float qk_norm_eps;
+};
+static_assert(sizeof(vk_op_gated_delta_net_push_constants) == 128, "vk_op_gated_delta_net_push_constants must be 128 bytes");
+
+struct vk_op_rms_norm_mul_silu_mul_push_constants {
+    uint32_t ne00, ne01, ne02, ne03;
+    uint32_t nb01, nb02, nb03;
+    uint32_t z_nb1, z_nb2, z_nb3;
+    uint32_t d_nb1, d_nb2, d_nb3;
+    uint32_t w_ne1, w_ne2, w_nb1, w_nb2;
+    uint32_t a_off, w_off, z_off, d_off;
+    float eps;
+};
+
+struct vk_op_add_softplus_mul_push_constants {
+    uint32_t ne;
+    uint32_t ne00, ne01, ne02, ne03;
+    uint32_t nb00, nb01, nb02, nb03;
+    uint32_t ne10, ne11, ne12, ne13;
+    uint32_t nb10, nb11, nb12, nb13;
+    uint32_t a_ne0;
+    uint32_t x_off, dt_off, a_off, d_off;
 };
 
 struct vk_op_ssm_scan_push_constants {

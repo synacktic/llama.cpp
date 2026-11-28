@@ -1,0 +1,79 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fused RMS_NORM + MUL(w) + [optional RESHAPE] + SILU(z) + MUL for F32 rows (ne0 <= 8 * sg_sz, ne0 % 4 == 0).
+// One subgroup per row, 128 threads/WG (4 rows/WG at sg_sz=32): zero barrier(), zero SLM,
+// all row inputs loaded into registers before storing (safe for in-place aliasing).
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint ne00; uint ne01; uint ne02; uint ne03;
+    uint nb01; uint nb02; uint nb03; // in vec4s
+    uint z_nb1; uint z_nb2; uint z_nb3; // in vec4s
+    uint d_nb1; uint d_nb2; uint d_nb3; // in vec4s
+    uint w_ne1; uint w_ne2; uint w_nb1; uint w_nb2; // in vec4s
+    uint a_off; uint w_off; uint z_off; uint d_off; // in vec4s
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly  buffer A4 { vec4 data_a4[]; };
+layout(binding = 1, std430) readonly  buffer W4 { vec4 data_w4[]; };
+layout(binding = 2, std430) readonly  buffer Z4 { vec4 data_z4[]; };
+layout(binding = 3, std430) writeonly buffer D4 { vec4 data_d4[]; };
+
+void main() {
+    const uint wg_idx = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u + gl_WorkGroupID.x;
+    const uint row    = wg_idx * gl_NumSubgroups + gl_SubgroupID;
+    const uint nrows  = p.ne01 * p.ne02 * p.ne03;
+    if (row >= nrows) {
+        return;
+    }
+
+    const uint i1 = row % p.ne01;
+    const uint t1 = row / p.ne01;
+    const uint i2 = t1 % p.ne02;
+    const uint i3 = t1 / p.ne02;
+
+    const uint lane  = gl_SubgroupInvocationID;
+    const uint sg_sz = gl_SubgroupSize;
+    const uint n4    = p.ne00 >> 2u;
+
+    const uint a4 = p.a_off + i1 * p.nb01 + i2 * p.nb02 + i3 * p.nb03;
+    const uint w4 = p.w_off + (i1 % p.w_ne1) * p.w_nb1 + (i2 % p.w_ne2) * p.w_nb2;
+    const uint z4 = p.z_off + i1 * p.z_nb1 + i2 * p.z_nb2 + i3 * p.z_nb3;
+    const uint d4 = p.d_off + i1 * p.d_nb1 + i2 * p.d_nb2 + i3 * p.d_nb3;
+
+    if (n4 <= sg_sz) {
+        const vec4 x0 = (lane < n4) ? data_a4[a4 + lane] : vec4(0.0f);
+        const vec4 w0 = (lane < n4) ? data_w4[w4 + lane] : vec4(0.0f);
+        const vec4 z0 = (lane < n4) ? data_z4[z4 + lane] : vec4(0.0f);
+        const float ss = subgroupAdd(dot(x0, x0));
+        const float scale = inversesqrt(ss / float(p.ne00) + p.eps);
+        if (lane < n4) {
+            const vec4 sz0 = z0 / (vec4(1.0f) + exp(-z0));
+            data_d4[d4 + lane] = ((x0 * scale) * w0) * sz0;
+        }
+    } else {
+        const uint l1 = lane + sg_sz;
+        const vec4 x0 = (lane < n4) ? data_a4[a4 + lane] : vec4(0.0f);
+        const vec4 x1 = (l1   < n4) ? data_a4[a4 + l1]   : vec4(0.0f);
+        const vec4 w0 = (lane < n4) ? data_w4[w4 + lane] : vec4(0.0f);
+        const vec4 w1 = (l1   < n4) ? data_w4[w4 + l1]   : vec4(0.0f);
+        const vec4 z0 = (lane < n4) ? data_z4[z4 + lane] : vec4(0.0f);
+        const vec4 z1 = (l1   < n4) ? data_z4[z4 + l1]   : vec4(0.0f);
+        const float ss = subgroupAdd(dot(x0, x0) + dot(x1, x1));
+        const float scale = inversesqrt(ss / float(p.ne00) + p.eps);
+        if (lane < n4) {
+            const vec4 sz0 = z0 / (vec4(1.0f) + exp(-z0));
+            data_d4[d4 + lane] = ((x0 * scale) * w0) * sz0;
+        }
+        if (l1 < n4) {
+            const vec4 sz1 = z1 / (vec4(1.0f) + exp(-z1));
+            data_d4[d4 + l1] = ((x1 * scale) * w1) * sz1;
+        }
+    }
+}
