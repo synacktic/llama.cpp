@@ -154,15 +154,10 @@ void main() {
                     }
                 }
 
-                [[unroll]]
-                for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
-                    const float val    = subgroupShuffleXor(max_val, mask);
-                    const uint  expert = subgroupShuffleXor(max_expert, mask);
-                    if (val > max_val || (val == max_val && expert < max_expert)) {
-                        max_val    = val;
-                        max_expert = expert;
-                    }
-                }
+                const float gmax = subgroupMax(max_val);
+                const uint  gexp = subgroupMin(max_val == gmax ? max_expert : 0xFFFFFFFFu);
+                max_val    = gmax;
+                max_expert = (gexp == 0xFFFFFFFFu) ? 0u : gexp;
 
                 if (uint(k) == lane) {
                     out_w0 = max_val;
@@ -203,17 +198,12 @@ void main() {
                     }
                 }
 
-                [[unroll]]
-                for (uint mask = WARP_SIZE / 2; mask > 0; mask /= 2) {
-                    const float val    = subgroupShuffleXor(max_val, mask);
-                    const float val_s  = subgroupShuffleXor(max_val_s, mask);
-                    const uint  expert = subgroupShuffleXor(max_expert, mask);
-                    if (val_s > max_val_s || (val_s == max_val_s && expert < max_expert)) {
-                        max_val    = val;
-                        max_val_s  = val_s;
-                        max_expert = expert;
-                    }
-                }
+                const float gmax_s = subgroupMax(max_val_s);
+                const uint  gexp   = subgroupMin(max_val_s == gmax_s ? max_expert : 0xFFFFFFFFu);
+                const uint  win_e  = (gexp == 0xFFFFFFFFu) ? 0u : gexp;
+                max_val    = subgroupShuffle(max_val, win_e & (WARP_SIZE - 1u));
+                max_val_s  = gmax_s;
+                max_expert = win_e;
 
                 if (uint(k) == lane) {
                     out_w0 = max_val;

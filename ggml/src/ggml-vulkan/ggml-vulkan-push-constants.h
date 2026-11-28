@@ -596,7 +596,7 @@ struct vk_op_multi_add_push_constants {
     uint32_t rms_partials;
 };
 
-static_assert(MAX_PARAMETER_COUNT == 12);
+static_assert(MAX_PARAMETER_COUNT == 14);
 
 static_assert(sizeof(vk_op_multi_add_push_constants) <= 256);
 

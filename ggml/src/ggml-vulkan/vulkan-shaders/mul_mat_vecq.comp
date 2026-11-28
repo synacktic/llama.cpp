@@ -13,7 +13,11 @@
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 #if defined(DATA_A_Q3_K)
+#if defined(Q3_K_K32)
+#define K_PER_ITER 32
+#else
 #define K_PER_ITER 64
+#endif
 #elif defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K)
 #define K_PER_ITER 32
 #define MMVQ_K32 1
@@ -30,9 +34,15 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 uint a_offset, b_offset, d_offset;
 
 #if defined(DATA_A_Q3_K)
+#if defined(Q3_K_K32)
+int32_t cache_b_qs_q3k[2][4];
+float   cache_b_ds_q3k[2];
+int32_t cache_b_sum_q3k[2];
+#else
 int32_t cache_b_qs_q3k[4][4];
 float   cache_b_ds_q3k[4];
 int32_t cache_b_sum_q3k[4];
+#endif
 #elif defined(MMVQ_K32)
 int32_t cache_b_qs_k32[2][4];
 vec2    cache_b_ds_k32[2];
@@ -77,6 +87,32 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #endif
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
 #if defined(DATA_A_Q3_K)
+#if defined(Q3_K_K32)
+        const uint lane_in_blk = (col >> 5u) & 7u;
+        const uint half128 = lane_in_blk >> 2u;
+        const uint s_pair  = (lane_in_blk >> 1u) & 1u;
+        const uint half16  = lane_in_blk & 1u;
+        const uint b_base_blk = (j * p.batch_stride_b + (col & ~255u)) / QUANT_K_Q8_1 + b_offset + (half128 << 2u) + (s_pair << 1u);
+        [[unroll]] for (uint u = 0u; u < 2u; ++u) {
+            const uint b_blk = b_base_blk + u;
+            const uint b_outer = b_blk >> 2u;
+            const uint b_inner = b_blk & 3u;
+            cache_b_ds_q3k[u] = float(data_b[b_outer].ds[b_inner].x);
+            const uint qs_base = (b_inner << 3u) + (half16 << 2u);
+            const int32_t q0 = data_b[b_outer].qs[qs_base + 0u];
+            const int32_t q1 = data_b[b_outer].qs[qs_base + 1u];
+            const int32_t q2 = data_b[b_outer].qs[qs_base + 2u];
+            const int32_t q3 = data_b[b_outer].qs[qs_base + 3u];
+            cache_b_qs_q3k[u][0] = q0;
+            cache_b_qs_q3k[u][1] = q1;
+            cache_b_qs_q3k[u][2] = q2;
+            cache_b_qs_q3k[u][3] = q3;
+            cache_b_sum_q3k[u] = dotPacked4x8EXT(0x01010101, q0)
+                               + dotPacked4x8EXT(0x01010101, q1)
+                               + dotPacked4x8EXT(0x01010101, q2)
+                               + dotPacked4x8EXT(0x01010101, q3);
+        }
+#else
         const uint lane_in_blk = (col >> 6u) & 3u;
         const uint half128 = lane_in_blk >> 1u;
         const uint half16  = lane_in_blk & 1u;
@@ -100,6 +136,7 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
                                + dotPacked4x8EXT(0x01010101, q2)
                                + dotPacked4x8EXT(0x01010101, q3);
         }
+#endif
 
         uint ibi = first_row * p.ncols;
         [[unroll]] for (uint n = 0; n < num_rows; ++n) {

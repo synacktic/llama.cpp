@@ -17,7 +17,7 @@ layout (push_constant) uniform parameter2
     uint ne20; uint ne21; uint ne22; uint ne23;
 
     // strides for srcs+dst
-    uint nb[12][4];
+    uint nb[14][4];
 
     uint rms_partials;
 } p;
@@ -35,6 +35,8 @@ layout (binding = 8)  buffer A8 {A_TYPE data_a[];} a8;
 layout (binding = 9)  buffer A9 {A_TYPE data_a[];} a9;
 layout (binding = 10) buffer A10 {A_TYPE data_a[];} a10;
 layout (binding = 11) buffer A11 {A_TYPE data_a[];} a11;
+layout (binding = 12) buffer A12 {A_TYPE data_a[];} a12;
+layout (binding = 13) buffer A13 {A_TYPE data_a[];} a13;
 layout (binding = 0)  buffer D0 {D_TYPE data_d[];} d0;
 layout (binding = 1)  buffer D1 {D_TYPE data_d[];} d1;
 layout (binding = 2)  buffer D2 {D_TYPE data_d[];} d2;
@@ -47,6 +49,8 @@ layout (binding = 8)  buffer D8 {D_TYPE data_d[];} d8;
 layout (binding = 9)  buffer D9 {D_TYPE data_d[];} d9;
 layout (binding = 10) buffer D10 {D_TYPE data_d[];} d10;
 layout (binding = 11) buffer D11 {D_TYPE data_d[];} d11;
+layout (binding = 12) buffer D12 {D_TYPE data_d[];} d12;
+layout (binding = 13) buffer D13 {D_TYPE data_d[];} d13;
 layout (binding = 0, std430)  buffer PartialBuf0 {float partial_sums[];} partials0;
 layout (binding = 1, std430)  buffer PartialBuf1 {float partial_sums[];} partials1;
 layout (binding = 2, std430)  buffer PartialBuf2 {float partial_sums[];} partials2;
@@ -59,6 +63,8 @@ layout (binding = 8, std430)  buffer PartialBuf8 {float partial_sums[];} partial
 layout (binding = 9, std430)  buffer PartialBuf9 {float partial_sums[];} partials9;
 layout (binding = 10, std430) buffer PartialBuf10 {float partial_sums[];} partials10;
 layout (binding = 11, std430) buffer PartialBuf11 {float partial_sums[];} partials11;
+layout (binding = 12, std430) buffer PartialBuf12 {float partial_sums[];} partials12;
+layout (binding = 13, std430) buffer PartialBuf13 {float partial_sums[];} partials13;
 
 layout(constant_id = 0) const uint num_srcs = 2;
 
@@ -76,6 +82,8 @@ FLOAT_TYPE load_a(uint b, uint i) {
     case 9:  return FLOAT_TYPE(a9.data_a[i]);
     case 10: return FLOAT_TYPE(a10.data_a[i]);
     case 11: return FLOAT_TYPE(a11.data_a[i]);
+    case 12: return FLOAT_TYPE(a12.data_a[i]);
+    case 13: return FLOAT_TYPE(a13.data_a[i]);
     default: return FLOAT_TYPE(0);
     }
 }
@@ -94,6 +102,8 @@ void store_d(uint b, uint i, FLOAT_TYPE v) {
     case 9:  d9.data_d[i] = D_TYPE(v); break;
     case 10: d10.data_d[i] = D_TYPE(v); break;
     case 11: d11.data_d[i] = D_TYPE(v); break;
+    case 12: d12.data_d[i] = D_TYPE(v); break;
+    case 13: d13.data_d[i] = D_TYPE(v); break;
     default: break;
     }
 }
@@ -112,6 +122,8 @@ void store_partial(uint b, uint i, float v) {
     case 9:  partials9.partial_sums[i] = v; break;
     case 10: partials10.partial_sums[i] = v; break;
     case 11: partials11.partial_sums[i] = v; break;
+    case 12: partials12.partial_sums[i] = v; break;
+    case 13: partials13.partial_sums[i] = v; break;
     default: break;
     }
 }

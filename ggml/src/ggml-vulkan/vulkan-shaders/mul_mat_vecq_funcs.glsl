@@ -273,6 +273,66 @@ uvec4 MMVQ_LOAD_Q3K(uint w, bool unaligned) {
 }
 
 FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
+#if defined(Q3_K_K32)
+    // 8 lanes per 256-element Q3_K superblock (32 elements/lane):
+    // each lane handles 2 subblocks (s_pair=0 -> s=0,1; s_pair=1 -> s=2,3), keeping all 16 lanes active at k=512.
+    const uint ib_k = ib_a >> 3u;
+    const bool unaligned = (ib_k & 1u) != 0u;
+    const uint w_base = (ib_k >> 1u) * 55u + (unaligned ? 27u : 0u);
+    const uint half128 = lane_in_blk >> 2u;
+    const uint s_pair  = (lane_in_blk >> 1u) & 1u;
+    const uint half16  = lane_in_blk & 1u;
+
+    const uvec4 qs    = MMVQ_LOAD_Q3K(w_base + 8u + (half128 << 3u) + (half16 << 2u), unaligned);
+    const uvec4 hmask = MMVQ_LOAD_Q3K(w_base + (half16 << 2u), unaligned);
+
+    const uint sw0 = MMVQ_DATA_A_U32[w_base + 24u];
+    const uint sw1 = MMVQ_DATA_A_U32[w_base + 25u];
+    const uint sw2 = MMVQ_DATA_A_U32[w_base + 26u];
+    uint sc0, sc1, sc2;
+    float d_val;
+    if (unaligned) {
+        const uint sw3 = MMVQ_DATA_A_U32[w_base + 27u];
+        sc0 = (sw0 >> 16u) | (sw1 << 16u);
+        sc1 = (sw1 >> 16u) | (sw2 << 16u);
+        sc2 = (sw2 >> 16u) | (sw3 << 16u);
+        d_val = unpackHalf2x16(sw3).y;
+    } else {
+        sc0 = sw0;
+        sc1 = sw1;
+        sc2 = sw2;
+        d_val = float(MMVQ_DATA_A[ib_k].d);
+    }
+
+    const uint s0_w = (s_pair != 0u) ? sc1 : sc0;
+    float acc = 0.0f;
+    [[unroll]] for (uint u = 0u; u < 2u; ++u) {
+        const uint s = (s_pair << 1u) | u;
+        const uint qs_shift = s << 1u;
+        const uint hm_shift = (half128 << 2u) + s;
+
+        const uint vals0 = ((qs.x >> qs_shift) & 0x03030303u) | (((hmask.x >> hm_shift) & 0x01010101u) << 2u);
+        const uint vals1 = ((qs.y >> qs_shift) & 0x03030303u) | (((hmask.y >> hm_shift) & 0x01010101u) << 2u);
+        const uint vals2 = ((qs.z >> qs_shift) & 0x03030303u) | (((hmask.z >> hm_shift) & 0x01010101u) << 2u);
+        const uint vals3 = ((qs.w >> qs_shift) & 0x03030303u) | (((hmask.w >> hm_shift) & 0x01010101u) << 2u);
+
+        const int32_t q_sum = dotPacked4x8EXT(int32_t(vals0), cache_b_qs_q3k[u][0])
+                            + dotPacked4x8EXT(int32_t(vals1), cache_b_qs_q3k[u][1])
+                            + dotPacked4x8EXT(int32_t(vals2), cache_b_qs_q3k[u][2])
+                            + dotPacked4x8EXT(int32_t(vals3), cache_b_qs_q3k[u][3])
+                            - 4 * cache_b_sum_q3k[u];
+
+        const uint is = (half128 << 3u) | (s << 1u) | half16;
+        const uint byte_sh = (is & 3u) << 3u;
+        const uint s0_b = (s0_w >> byte_sh) & 0xFFu;
+        const uint s1_b = (sc2  >> byte_sh) & 0xFFu;
+        const int  sc   = int(((s0_b >> (4u * half128)) & 0xFu) |
+                              (((s1_b >> (2u * (is >> 2u))) & 0x3u) << 4u)) - 32;
+        acc += float(sc) * cache_b_ds_q3k[u] * float(q_sum);
+    }
+
+    return FLOAT_TYPE(d_val * acc);
+#else
     // 4 lanes per 256-element Q3_K superblock (64 elements/lane):
     // each lane loads its qs[0..3], hmask[0..3], and scales+d ONCE and computes all 4 shifts (s=0..3).
     const uint ib_k = ib_a >> 3u;
@@ -329,6 +389,7 @@ FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
     }
 
     return FLOAT_TYPE(d_val * acc);
+#endif
 }
 #endif
 
