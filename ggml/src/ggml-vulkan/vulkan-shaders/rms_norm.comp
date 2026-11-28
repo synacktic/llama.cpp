@@ -49,6 +49,11 @@ layout (binding = 4) readonly buffer E {float data_e[];};
 
 layout (binding = 3) readonly buffer I {uvec2 data_i[];};
 
+#elif !defined(DATA_A_BF16) && !defined(DATA_B_BF16) && !defined(DATA_D_BF16) && !defined(DATA_A_F16) && !defined(DATA_B_F16) && !defined(DATA_D_F16)
+#define RMS_NORM_VEC4_FAST 1
+layout (binding = 0) readonly buffer A4 {vec4 data_a4[];};
+layout (binding = 1) readonly buffer B4 {vec4 data_b4[];};
+layout (binding = 2) writeonly buffer D4 {vec4 data_d4[];};
 #endif
 
 layout (constant_id = 1) const bool do_multiply = false;
@@ -204,11 +209,80 @@ void rms_norm(uint num_iters) {
     }
 }
 
+#if defined(RMS_NORM_VEC4_FAST) && USE_SUBGROUP_ADD
+bool rms_norm_vec4_fast() {
+    const uint ncols = p.ne00;
+    if ((ncols & 3u) != 0u || ncols < 4u * uint(BLOCK_SIZE) || ncols > 8u * uint(BLOCK_SIZE) ||
+        p.nb00 != 1u || (do_multiply && (ncols != p.ne10 || p.nb10 != 1u))) {
+        return false;
+    }
+    if (((p.nb01 | p.nb02 | p.nb03 | p.nb11 | p.nb12 | p.nb13 | get_aoffset() | get_boffset() | get_doffset()) & 3u) != 0u) {
+        return false;
+    }
+    const uint nrows     = gl_NumWorkGroups.x;
+    const uint nchannels = p.ne02;
+    const uint nsamples  = p.ne03;
+    const uint row       = gl_WorkGroupID.x;
+    const uint tid       = gl_LocalInvocationID.x;
+    const uint n4        = ncols >> 2u;
+
+    for (uint samp = gl_WorkGroupID.z; samp < nsamples; samp += gl_NumWorkGroups.z) {
+        for (uint channel = gl_WorkGroupID.y; channel < nchannels; channel += gl_NumWorkGroups.y) {
+            barrier();
+            const uint a4 = (samp*p.nb03 + channel*p.nb02 + row*p.nb01 + get_aoffset()) >> 2u;
+            const uint b4 = (src1_idx(0, row, channel, samp) + get_boffset()) >> 2u;
+            const uint d4 = (((samp*nchannels + channel)*nrows + row)*ncols + get_doffset()) >> 2u;
+
+            if (n4 == uint(BLOCK_SIZE)) {
+                const vec4 v0 = data_a4[a4 + tid];
+                float sum4 = subgroupAdd(dot(v0, v0));
+                if (subgroupElect()) {
+                    sumsh[gl_SubgroupID] = sum4;
+                }
+                barrier();
+                sum4 = 0.0f;
+                for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                    sum4 += sumsh[i];
+                }
+                sum4 = subgroupAdd(sum4);
+                const float scale = inversesqrt(sum4 / float(ncols) + float(p.param1)) * float(p.param2);
+                data_d4[d4 + tid] = do_multiply ? ((v0 * scale) * data_b4[b4 + tid]) : (v0 * scale);
+            } else {
+                const vec4 v0 = data_a4[a4 + tid];
+                const uint i1 = tid + uint(BLOCK_SIZE);
+                const vec4 v1 = (i1 < n4) ? data_a4[a4 + i1] : vec4(0.0f);
+                float sum4 = subgroupAdd(dot(v0, v0) + dot(v1, v1));
+                if (subgroupElect()) {
+                    sumsh[gl_SubgroupID] = sum4;
+                }
+                barrier();
+                sum4 = 0.0f;
+                for (uint i = gl_SubgroupInvocationID; i < gl_NumSubgroups; i += gl_SubgroupSize) {
+                    sum4 += sumsh[i];
+                }
+                sum4 = subgroupAdd(sum4);
+                const float scale = inversesqrt(sum4 / float(ncols) + float(p.param1)) * float(p.param2);
+                data_d4[d4 + tid] = do_multiply ? ((v0 * scale) * data_b4[b4 + tid]) : (v0 * scale);
+                if (i1 < n4) {
+                    data_d4[d4 + i1] = do_multiply ? ((v1 * scale) * data_b4[b4 + i1]) : (v1 * scale);
+                }
+            }
+        }
+    }
+    return true;
+}
+#endif
+
 void main() {
 #if RMS_NORM_ROPE_FUSION
     const uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;
     rms_norm(num_blocks);
 #else
+#if defined(RMS_NORM_VEC4_FAST) && USE_SUBGROUP_ADD
+    if (rms_norm_vec4_fast()) {
+        return;
+    }
+#endif
     // instantiate the rms_norm function for several different
     // dimensions, to allow loop unrolling
     uint num_blocks = (p.ne00 + BLOCK_SIZE - 1) / BLOCK_SIZE;

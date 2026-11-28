@@ -598,6 +598,21 @@ struct vk_op_multi_add_push_constants {
 
 static_assert(MAX_PARAMETER_COUNT == 14);
 
+struct vk_op_multi_add_rms_norm_mul_push_constants {
+    uint32_t n4;
+    uint32_t ne0;
+    uint32_t w_nb1;
+    uint32_t d_add_nb1;
+    uint32_t d_norm_nb1;
+    uint32_t flags;
+    float    eps;
+    uint32_t _pad;
+    uint32_t src_nb1[12];
+    uint32_t src_buf_off4[12];
+};
+
+static_assert(sizeof(vk_op_multi_add_rms_norm_mul_push_constants) == 128);
+
 static_assert(sizeof(vk_op_multi_add_push_constants) <= 256);
 
 struct vk_op_topk_moe_push_constants {

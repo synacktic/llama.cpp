@@ -925,6 +925,7 @@ struct vk_device_struct {
     // indexed by num_additional_fused_ops == num_adds - 1
     vk_pipeline pipeline_multi_add[MAX_FUSED_ADDS];
     vk_pipeline pipeline_multi_add_rms[MAX_FUSED_ADDS];
+    vk_pipeline pipeline_multi_add_rms_norm_mul[MAX_FUSED_ADDS];
 
     vk_pipeline pipeline_add_id_f32;
 
@@ -1423,6 +1424,8 @@ struct ggml_backend_vk_context {
     bool fused_loop_ctrl_down {};
     bool fused_loop_ctrl_gain_mix {};
     bool fused_conv_step_add {};
+    bool fused_multi_add_rms_norm_mul {};
+    bool fused_multi_add_rms_write_add {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER
