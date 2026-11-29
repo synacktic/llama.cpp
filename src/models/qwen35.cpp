@@ -1,6 +1,9 @@
 #include "models.h"
 #include "llama-memory-recurrent.h"
 
+#include <cmath>
+#include <cstdlib>
+
 void llama_model_qwen35::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS,       hparams.f_norm_rms_eps);
     ml.get_key_or_arr(LLM_KV_ROPE_DIMENSION_SECTIONS,    hparams.rope_sections, 4, true);
@@ -662,7 +665,15 @@ llama_model_qwen35::graph_mtp::graph_mtp(const llm_graph_params & params)
     ggml_tensor * head_w = layer.nextn.shared_head_head ? layer.nextn.shared_head_head : model.output;
     ggml_tensor * head_s = layer.nextn.shared_head_head ? layer.nextn.shared_head_head_s : model.output_s;
     GGML_ASSERT(head_w && "QWEN35 MTP: missing LM head (nextn.shared_head_head or model.output)");
-    cur = build_lora_mm(head_w, cur, head_s);
+    static const int64_t mtp_head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
+    if (mtp_head_rows > 0 && mtp_head_rows < head_w->ne[1] && head_s == nullptr) {
+        ggml_tensor * w = ggml_view_2d(ctx0, head_w, head_w->ne[0], mtp_head_rows, head_w->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, w, cur);
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head_w->ne[1] - mtp_head_rows, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

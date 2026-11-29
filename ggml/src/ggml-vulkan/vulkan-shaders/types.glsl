@@ -989,7 +989,7 @@ void init_iq_shmem(uvec3 wgsize)
 #endif
 
 #if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
-#if defined(DATA_A_IQ2_S)
+#if defined(DATA_A_IQ2_S) && !defined(USE_IQ_LUT_BUF)
 shared uvec2 iq2s_grid[1024];
 #elif defined(DATA_A_IQ2_XS) && !defined(USE_IQ_LUT_BUF)
 shared uvec2 iq2xs_grid[512];
@@ -1300,6 +1300,7 @@ struct block_iq2_s_packed16
 };
 
 #if defined(DATA_A_IQ2_S)
+#if !defined(USE_IQ_LUT_BUF)
 
 const uvec2 iq2s_grid_const[1024] = {
     uvec2(0x08080808, 0x08080808), uvec2(0x0808082b, 0x08080808), uvec2(0x08081919, 0x08080808), uvec2(0x08082b08, 0x08080808),
@@ -1573,6 +1574,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ2_S)
 #define QUANT_K QUANT_K_IQ2_S
@@ -1894,6 +1896,7 @@ int iq4nl_lut_i8(uint idx) {
     return bitfieldExtract(int(w), int((idx & 3u) << 3u), 8);
 }
 
+#if !defined(NO_IQ4NL_SHMEM)
 #ifdef KVALUES_IQ4NL_I8
 shared int8_t kvalues_iq4nl[16];
 #else
@@ -1926,6 +1929,7 @@ i32vec2 iq4nl_to_i8x8(uint32_t vui) {
 }
 #endif
 #endif
+#endif // !defined(NO_IQ4NL_SHMEM)
 #endif
 
 #if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)

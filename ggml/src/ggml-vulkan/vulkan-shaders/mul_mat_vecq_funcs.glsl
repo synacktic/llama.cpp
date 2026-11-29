@@ -726,3 +726,48 @@ FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
     return FLOAT_TYPE(float(cache_b_ds.x) * (db0 * float(q_sum0) + db1 * float(q_sum1)));
 }
 #endif
+
+#if defined(DATA_A_IQ2_S)
+FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
+    const uint ib_k = ib_a / 8u;
+    const uint ib32 = (ib_a & 7u) + iqs;
+
+    const float d = float(MMVQ_DATA_A[ib_k].d);
+    const uint scale_raw = uint(MMVQ_DATA_A[ib_k].scales[ib32]);
+    const float db0 = d * (0.125f + 0.25f * float(scale_raw & 0xFu));
+    const float db1 = d * (0.125f + 0.25f * float(scale_raw >> 4u));
+    const uint qh = uint(MMVQ_DATA_A[ib_k].qh[ib32]);
+
+    const uint qs01 = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[2u * ib32 + 0u]);
+    const uint s01  = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[16u + 2u * ib32 + 0u]);
+    int32_t q_sum0 = 0;
+    [[unroll]] for (int l = 0; l < 2; ++l) {
+        const uint q_lo = (qs01 >> (8u * uint(l))) & 0xFFu;
+        const uint q_hi = ((qh >> (2u * uint(l))) & 3u) << 8u;
+        const uint sign8 = (s01 >> (8u * uint(l))) & 0xFFu;
+        const uvec2 g = iq2s_grid[q_lo | q_hi];
+        const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
+        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
+        const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
+        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
+        q_sum0 += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
+        q_sum0 += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
+    }
+    const uint qs23 = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[2u * ib32 + 1u]);
+    const uint s23  = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[16u + 2u * ib32 + 1u]);
+    int32_t q_sum1 = 0;
+    [[unroll]] for (int l = 2; l < 4; ++l) {
+        const uint q_lo = (qs23 >> (8u * uint(l - 2))) & 0xFFu;
+        const uint q_hi = ((qh >> (2u * uint(l))) & 3u) << 8u;
+        const uint sign8 = (s23 >> (8u * uint(l - 2))) & 0xFFu;
+        const uvec2 g = iq2s_grid[q_lo | q_hi];
+        const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
+        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
+        const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
+        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
+        q_sum1 += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
+        q_sum1 += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
+    }
+    return FLOAT_TYPE(float(cache_b_ds.x) * (db0 * float(q_sum0) + db1 * float(q_sum1)));
+}
+#endif

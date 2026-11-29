@@ -5,7 +5,7 @@
 
 #define MMQ
 #define NEEDS_IQ1S_GRID_GPU
-#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS)
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #define USE_IQ_LUT_BUF
 #endif
 #define KVALUES_IQ4NL_I8
@@ -28,7 +28,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #define K_PER_ITER 16
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 8
-#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ4_XS)
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ4_XS)
 #define K_PER_ITER 32
 #else
 #error unimplemented
@@ -300,7 +300,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #endif
     uint col = tid * K_PER_ITER;
 #ifdef FUSE_SWIGLU
-#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS)
+#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
     for (uint i = 0; i < num_iters; ++i) {
         iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
         col += col_stride;
@@ -327,7 +327,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     reduce_result(temp, temp_up, d_offset, first_row, num_rows, tid);
 #else
-#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS)
+#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
     // Keep K-quant & IQ1/IQ2 shaders compact (each iter already processes 32-64 elements/lane; avoids >128 GRFs and I-cache bloat)
     for (uint i = 0; i < num_iters; ++i) {
         iter(temp, first_row, num_rows, col, b_qs_idx);

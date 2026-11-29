@@ -2,6 +2,10 @@
 
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
+#ifdef USE_SUBGROUP_ADD_NO_SHMEM
+#define NO_IQ4NL_SHMEM
+#endif
+
 #include "mul_mat_vec_base.glsl"
 
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
@@ -35,15 +39,21 @@ void calc_superblock(const uint a_offset, const uint b_offset, const uint ib32, 
                 const vec4 b0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + l]);
                 const vec4 b1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + y_idx) / 4 + 4 + l]);
 
-                sum[j] = fma(FLOAT_TYPE(b0.x), FLOAT_TYPE(kvalues_iq4nl[q0.x]),
-                        fma(FLOAT_TYPE(b0.y), FLOAT_TYPE(kvalues_iq4nl[q0.y]),
-                        fma(FLOAT_TYPE(b0.z), FLOAT_TYPE(kvalues_iq4nl[q0.z]),
-                        fma(FLOAT_TYPE(b0.w), FLOAT_TYPE(kvalues_iq4nl[q0.w]),
-                        fma(FLOAT_TYPE(b1.x), FLOAT_TYPE(kvalues_iq4nl[q1.x]),
-                        fma(FLOAT_TYPE(b1.y), FLOAT_TYPE(kvalues_iq4nl[q1.y]),
-                        fma(FLOAT_TYPE(b1.z), FLOAT_TYPE(kvalues_iq4nl[q1.z]),
-                        fma(FLOAT_TYPE(b1.w), FLOAT_TYPE(kvalues_iq4nl[q1.w]),
+#ifdef NO_IQ4NL_SHMEM
+#define IQ4XS_VAL(idx) FLOAT_TYPE(iq4nl_lut_i8(idx))
+#else
+#define IQ4XS_VAL(idx) FLOAT_TYPE(kvalues_iq4nl[idx])
+#endif
+                sum[j] = fma(FLOAT_TYPE(b0.x), IQ4XS_VAL(q0.x),
+                        fma(FLOAT_TYPE(b0.y), IQ4XS_VAL(q0.y),
+                        fma(FLOAT_TYPE(b0.z), IQ4XS_VAL(q0.z),
+                        fma(FLOAT_TYPE(b0.w), IQ4XS_VAL(q0.w),
+                        fma(FLOAT_TYPE(b1.x), IQ4XS_VAL(q1.x),
+                        fma(FLOAT_TYPE(b1.y), IQ4XS_VAL(q1.y),
+                        fma(FLOAT_TYPE(b1.z), IQ4XS_VAL(q1.z),
+                        fma(FLOAT_TYPE(b1.w), IQ4XS_VAL(q1.w),
                         sum[j]))))))));
+#undef IQ4XS_VAL
             }
         }
 
@@ -83,7 +93,9 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 void main() {
     const uint first_row = NUM_ROWS * MMV_ROW_BLOCK;
 
+#ifndef NO_IQ4NL_SHMEM
     init_iq_shmem(gl_WorkGroupSize);
+#endif
 
     // do NUM_ROWS at a time, unless there aren't enough remaining rows
     if (first_row + NUM_ROWS <= p.stride_d) {
