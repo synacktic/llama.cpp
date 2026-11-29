@@ -1917,19 +1917,26 @@ void init_iq_shmem(uvec3 wgsize)
     }
     barrier();
 }
+#endif
+#endif // !defined(NO_IQ4NL_SHMEM)
 
+#if defined(DATA_A_IQ4_NL) || defined(DATA_A_IQ4_XS)
 #ifdef KVALUES_IQ4NL_I8
 i32vec2 iq4nl_to_i8x8(uint32_t vui) {
     const u8vec4 i0 = unpack8( vui       & 0x0F0F0F0F);
     const u8vec4 i1 = unpack8((vui >> 4) & 0x0F0F0F0F);
-
+#if defined(NO_IQ4NL_SHMEM)
+    return i32vec2(
+        pack32(i8vec4(int8_t(iq4nl_lut_i8(i0.x)), int8_t(iq4nl_lut_i8(i0.y)), int8_t(iq4nl_lut_i8(i0.z)), int8_t(iq4nl_lut_i8(i0.w)))),
+        pack32(i8vec4(int8_t(iq4nl_lut_i8(i1.x)), int8_t(iq4nl_lut_i8(i1.y)), int8_t(iq4nl_lut_i8(i1.z)), int8_t(iq4nl_lut_i8(i1.w)))));
+#else
     return i32vec2(
         pack32(i8vec4(kvalues_iq4nl[i0.x], kvalues_iq4nl[i0.y], kvalues_iq4nl[i0.z], kvalues_iq4nl[i0.w])),
         pack32(i8vec4(kvalues_iq4nl[i1.x], kvalues_iq4nl[i1.y], kvalues_iq4nl[i1.z], kvalues_iq4nl[i1.w])));
+#endif
 }
 #endif
 #endif
-#endif // !defined(NO_IQ4NL_SHMEM)
 #endif
 
 #if defined(DATA_A_MXFP4) || defined(DATA_A_NVFP4)

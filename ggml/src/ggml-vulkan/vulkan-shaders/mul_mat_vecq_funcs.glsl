@@ -16,6 +16,8 @@
 #define MMVQ_REPACK repack
 #define MMVQ_LOAD_Q3K load_q3k_u32x4
 #define MMVQ_LOAD_Q6K load_q6k_u32x4
+#define MMVQ_Q6K_UNPACK q6k_unpack_row
+#define MMVQ_IQ4_UNPACK iq4_unpack_row
 #endif
 
 #if defined(DATA_A_Q2_0)
@@ -473,8 +475,10 @@ uvec4 MMVQ_LOAD_Q6K(uint w, bool unaligned) {
     return uvec4(v0, v1, v2, v3);
 }
 
-// 8 lanes per 256-element superblock (32 elements/lane): loads ql, qh, and d ONCE for both nibbles (s=0,1).
-FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
+// 8 lanes per 256-element superblock (32 elements/lane): loads ql, qh, and d ONCE for both nibbles (s=0,1),
+// converting unsigned [0..63] quants to signed [-32..+31] via ((raw + 0x60606060u) ^ 0x80808080u).
+void MMVQ_Q6K_UNPACK(const uint ib_a, const uint lane_in_blk,
+                     out i32vec4 v0, out i32vec4 v1, out float ds0, out float ds1) {
     const uint ib_k = ib_a >> 3u;
     const bool unaligned = (ib_k & 1u) != 0u;
     const uint w_base = (ib_k >> 1u) * 105u + (unaligned ? 52u : 0u);
@@ -486,51 +490,45 @@ FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint lane_in_blk) {
     const uvec4 qh = MMVQ_LOAD_Q6K(w_base + 32u + (half128 << 3u) + (half16 << 2u), unaligned);
     const float d_val = unaligned ? unpackHalf2x16(MMVQ_DATA_A_U32[w_base + 52u]).y : float(MMVQ_DATA_A[ib_k].d);
 
-    float acc = 0.0f;
-    [[unroll]] for (uint s = 0u; s < 2u; ++s) {
-        const uint ql_shift = s << 2u;
-        const uint qh_shift = (s << 2u) + ((sub4 >> 1u) << 1u);
+    const uint qh_sh0 = (sub4 >> 1u) << 1u;
+    const uvec4 raw0 = (ql & 0x0F0F0F0Fu) | (((qh >> qh_sh0) & 0x03030303u) << 4u);
+    v0 = i32vec4((raw0 + 0x60606060u) ^ 0x80808080u);
 
-        const uint vals0 = ((ql.x >> ql_shift) & 0x0F0F0F0Fu) | (((qh.x >> qh_shift) & 0x03030303u) << 4u);
-        const uint vals1 = ((ql.y >> ql_shift) & 0x0F0F0F0Fu) | (((qh.y >> qh_shift) & 0x03030303u) << 4u);
-        const uint vals2 = ((ql.z >> ql_shift) & 0x0F0F0F0Fu) | (((qh.z >> qh_shift) & 0x03030303u) << 4u);
-        const uint vals3 = ((ql.w >> ql_shift) & 0x0F0F0F0Fu) | (((qh.w >> qh_shift) & 0x03030303u) << 4u);
+    const uint qh_sh1 = 4u + qh_sh0;
+    const uvec4 raw1 = ((ql >> 4u) & 0x0F0F0F0Fu) | (((qh >> qh_sh1) & 0x03030303u) << 4u);
+    v1 = i32vec4((raw1 + 0x60606060u) ^ 0x80808080u);
 
-        const int32_t q_sum = dotPacked4x8EXT(int32_t(vals0), cache_b_qs_k32[s][0])
-                            + dotPacked4x8EXT(int32_t(vals1), cache_b_qs_k32[s][1])
-                            + dotPacked4x8EXT(int32_t(vals2), cache_b_qs_k32[s][2])
-                            + dotPacked4x8EXT(int32_t(vals3), cache_b_qs_k32[s][3])
-                            - 32 * cache_b_sum_k32[s];
-
-        const uint is = (half128 << 3u) + (s << 2u) + sub4;
-        const uint bo = (unaligned ? 194u : 192u) + is;
-        const int sc = bitfieldExtract(int(MMVQ_DATA_A_U32[w_base + (bo >> 2u)]), int((bo & 3u) << 3u), 8);
-        acc += float(sc) * cache_b_ds_k32[s].x * float(q_sum);
-    }
-
-    return FLOAT_TYPE(d_val * acc);
+    const uint is0 = (half128 << 3u) + sub4;
+    const uint bo0 = (unaligned ? 194u : 192u) + is0;
+    const uint bo1 = bo0 + 4u;
+    const int sc0 = bitfieldExtract(int(MMVQ_DATA_A_U32[w_base + (bo0 >> 2u)]), int((bo0 & 3u) << 3u), 8);
+    const int sc1 = bitfieldExtract(int(MMVQ_DATA_A_U32[w_base + (bo1 >> 2u)]), int((bo1 & 3u) << 3u), 8);
+    ds0 = d_val * float(sc0);
+    ds1 = d_val * float(sc1);
 }
 #endif
 
 #if defined(DATA_A_IQ4_XS)
-FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
-    const uint ib = ib_a / 8;
-    const uint ib32 = ib_a % 8;
+void MMVQ_IQ4_UNPACK(const uint ib_a, out i32vec2 w0, out i32vec2 w1, out i32vec2 w2, out i32vec2 w3, out float d) {
+    const uint ib = ib_a >> 3u;
+    const uint ib32 = ib_a & 7u;
+    w0 = iq4nl_to_i8x8(MMVQ_DATA_A_PACKED32[ib].qs[4u * ib32 + 0u]);
+    w1 = iq4nl_to_i8x8(MMVQ_DATA_A_PACKED32[ib].qs[4u * ib32 + 1u]);
+    w2 = iq4nl_to_i8x8(MMVQ_DATA_A_PACKED32[ib].qs[4u * ib32 + 2u]);
+    w3 = iq4nl_to_i8x8(MMVQ_DATA_A_PACKED32[ib].qs[4u * ib32 + 3u]);
+    const uint sl = (MMVQ_DATA_A_PACKED32[ib].scales_l >> (4u * ib32)) & 0xFu;
+    const uint sh = (MMVQ_DATA_A_PACKED32[ib].scales_h >> (2u * ib32)) & 3u;
+    d = float(MMVQ_DATA_A[ib].d) * float(int(sl | (sh << 4u)) - 32);
+}
+#endif
 
-    int32_t q_sum = 0;
-    [[unroll]] for (uint j = 0; j < 4; ++j) {
-        const uint32_t vui = data_a_packed32[ib].qs[4 * ib32 + j];
-        const i32vec2 qs_a = iq4nl_to_i8x8(vui);
-
-        q_sum += dotPacked4x8EXT(qs_a.x, cache_b_qs[j]);
-        q_sum += dotPacked4x8EXT(qs_a.y, cache_b_qs[j + 4]);
-    }
-
-    const uint sl = (data_a_packed32[ib].scales_l >> (4 * ib32)) & 0xF;
-    const uint sh = (data_a_packed32[ib].scales_h >> (2 * ib32)) & 3;
-    const float d = float(data_a[ib].d) * float(int(sl | (sh << 4)) - 32);
-
-    return FLOAT_TYPE(float(cache_b_ds.x) * d * float(q_sum));
+#if defined(DATA_A_IQ4_NL)
+void MMVQ_IQ4_UNPACK(const uint ib_a, out i32vec2 w0, out i32vec2 w1, out i32vec2 w2, out i32vec2 w3, out float d) {
+    w0 = iq4nl_to_i8x8(pack32(u16vec2(MMVQ_DATA_A_PACKED16[ib_a].qs[0], MMVQ_DATA_A_PACKED16[ib_a].qs[1])));
+    w1 = iq4nl_to_i8x8(pack32(u16vec2(MMVQ_DATA_A_PACKED16[ib_a].qs[2], MMVQ_DATA_A_PACKED16[ib_a].qs[3])));
+    w2 = iq4nl_to_i8x8(pack32(u16vec2(MMVQ_DATA_A_PACKED16[ib_a].qs[4], MMVQ_DATA_A_PACKED16[ib_a].qs[5])));
+    w3 = iq4nl_to_i8x8(pack32(u16vec2(MMVQ_DATA_A_PACKED16[ib_a].qs[6], MMVQ_DATA_A_PACKED16[ib_a].qs[7])));
+    d = float(MMVQ_DATA_A[ib_a].d);
 }
 #endif
 

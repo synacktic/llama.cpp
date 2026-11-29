@@ -4,6 +4,9 @@
 #include "llama-kv-cache.h"
 #include "llama-kv-cache-iswa.h"
 
+#include <cmath>
+#include <cstdlib>
+
 void llama_model_dflash::load_arch_hparams(llama_model_loader & ml) {
 
     ml.get_key(LLM_KV_EMBEDDING_SCALE, hparams.f_embedding_scale, false);
@@ -560,11 +563,22 @@ ggml_tensor * llama_model_dflash::graph_base::build_layers(ggml_tensor * inp_tok
 
 ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     const auto [output, output_s] = get_lm_head(*this, model);
-    cur = build_lora_mm(output, cur, output_s);
+    static const int64_t mtp_head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
+    const bool trunc_head = !model.d2t && mtp_head_rows > 0 && mtp_head_rows < output->ne[1] &&
+                            output_s == nullptr && hparams.f_final_logit_softcapping == 0.0f;
+    if (trunc_head) {
+        ggml_tensor * w = ggml_view_2d(ctx0, output, output->ne[0], mtp_head_rows, output->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, w, cur);
+        const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab - mtp_head_rows, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(output, cur, output_s);
 
-    // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
-    if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
-        cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        // a padded lm head (e.g. shared from the target): drop the rows past the vocabulary
+        if (!model.d2t && cur->ne[0] > (int64_t) model.vocab.n_tokens()) {
+            cur = ggml_cont(ctx0, ggml_view_2d(ctx0, cur, model.vocab.n_tokens(), cur->ne[1], cur->nb[1], 0));
+        }
     }
 
     // DFlash2 feeds these logits to the selector, so they need the target's output
