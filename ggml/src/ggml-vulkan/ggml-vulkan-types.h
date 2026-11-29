@@ -573,6 +573,13 @@ static constexpr std::initializer_list<ggml_op> topk_moe_sqrt_softplus_norm_bias
                                                                                   GGML_OP_SUM_ROWS, GGML_OP_CLAMP,
                                                                                   GGML_OP_DIV,      GGML_OP_RESHAPE };
 
+static constexpr std::initializer_list<ggml_op> topk_moe_sqrt_softplus_norm_bias_eps{ GGML_OP_UNARY,    GGML_OP_SQRT,
+                                                                                      GGML_OP_RESHAPE,  GGML_OP_ADD,
+                                                                                      GGML_OP_ARGSORT,  GGML_OP_VIEW,
+                                                                                      GGML_OP_GET_ROWS, GGML_OP_RESHAPE,
+                                                                                      GGML_OP_SUM_ROWS, GGML_OP_SCALE,
+                                                                                      GGML_OP_DIV,      GGML_OP_RESHAPE };
+
 static constexpr std::initializer_list<ggml_op> topk_moe_early_softmax     { GGML_OP_SOFT_MAX, GGML_OP_RESHAPE,  GGML_OP_ARGSORT,
                                                                              GGML_OP_VIEW,     GGML_OP_GET_ROWS };
 
@@ -613,6 +620,10 @@ static constexpr std::initializer_list<ggml_op> mmid_swiglu_pattern { GGML_OP_MU
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
 static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+
+static constexpr std::initializer_list<ggml_op> hc_pre_affine_pattern  { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE };
+static constexpr std::initializer_list<ggml_op> hc_post_affine_pattern { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static constexpr std::initializer_list<ggml_op> rms_norm_mul_mat_pattern { GGML_OP_RMS_NORM, GGML_OP_MUL_MAT };
 
 static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
@@ -1037,7 +1048,11 @@ struct vk_device_struct {
     vk_pipeline pipeline_dsv4_hc_comb_f32;
     vk_pipeline pipeline_dsv4_hc_pre_f32;
     vk_pipeline pipeline_dsv4_hc_pre_gated_f32;
+    vk_pipeline pipeline_dsv4_hc_pre_affine_f32;
     vk_pipeline pipeline_dsv4_hc_post_f32;
+    vk_pipeline pipeline_dsv4_hc_post_affine_f32;
+    vk_pipeline pipeline_dsv4_hc_post_nocomb_affine_f32;
+    vk_pipeline pipeline_rms_norm_mul_mat_f32;
     vk_pipeline pipeline_depth_mix_f32;
     vk_pipeline pipeline_depth_mix_batch_f32;
     vk_pipeline pipeline_depth_mix_norm_mul_f32;
@@ -1114,6 +1129,7 @@ struct vk_device_struct {
 
     vk::Fence fence;
     vk_buffer sync_staging;
+    vk_buffer iq_lut_buf;
 
     ggml_backend_buffer_type buffer_type;
 
@@ -1220,6 +1236,8 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
+
+#define MAT_VEC_FUSION_FLAGS_SWIGLU_CLAMP 0x10
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1374,6 +1392,7 @@ struct ggml_backend_vk_context {
     vk_buffer prealloc_x, prealloc_y, prealloc_split_k, prealloc_add_rms_partials, sync_staging;
     vk::Fence fence, almost_ready_fence;
     bool submit_pending {};
+    bool uma_host_read_ready {};
     bool almost_ready_fence_pending {};
     // Set before op_add and unset after op_rms_norm to indicate that the add should
     // write partial sums to accumulate the square of the vector components
@@ -1427,6 +1446,9 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_hc_pre_affine {};
+    bool fused_hc_post_affine {};
+    bool fused_rms_norm_mul_mat_f32 {};
     bool fused_mm_swiglu {};
     bool fused_mmid_situ {};
     bool fused_mul_l2_norm {};

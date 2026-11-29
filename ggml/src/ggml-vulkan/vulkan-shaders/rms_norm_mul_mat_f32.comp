@@ -1,0 +1,73 @@
+#version 450
+
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_EXT_control_flow_attributes : enable
+
+// Fused RMS_NORM + F32 GEMV for small-M, large-K projections (e.g. DeepSeek-V4.1 hc_fn [20480, 24]).
+// Each 256-thread WG computes 1 output row while accumulating both sum(x^2) and dot(w[row], x)
+// in a single pass with vec4 loads, scaling by inversesqrt(sum_sq / k + eps) once at the end.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint k;
+    uint m;
+    uint T;
+    uint x_nb1;
+    uint w_nb1;
+    uint d_nb1;
+    uint x_off;
+    uint w_off;
+    uint d_off;
+    float eps;
+} p;
+
+layout(binding = 0, std430) readonly buffer X { vec4 data_x[]; };
+layout(binding = 1, std430) readonly buffer W { vec4 data_w[]; };
+layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+
+shared float sh_ss[32];
+shared float sh_acc[32];
+
+void main() {
+    const uint row = gl_WorkGroupID.x;
+    const uint t   = gl_WorkGroupID.y;
+    const uint tid = gl_LocalInvocationID.x;
+    if (row >= p.m || t >= p.T) {
+        return;
+    }
+
+    const uint k4     = p.k >> 2u;
+    const uint x_base = p.x_off + t * p.x_nb1;
+    const uint w_base = p.w_off + row * p.w_nb1;
+
+    float ss  = 0.0f;
+    float acc = 0.0f;
+    for (uint i = tid; i < k4; i += 256u) {
+        const vec4 xv = data_x[x_base + i];
+        const vec4 wv = data_w[w_base + i];
+        ss  += dot(xv, xv);
+        acc += dot(wv, xv);
+    }
+
+    const float sg_ss  = subgroupAdd(ss);
+    const float sg_acc = subgroupAdd(acc);
+    const uint sg = gl_SubgroupID;
+    if (subgroupElect()) {
+        sh_ss[sg]  = sg_ss;
+        sh_acc[sg] = sg_acc;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        float tot_ss  = 0.0f;
+        float tot_acc = 0.0f;
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            tot_ss  += sh_ss[s];
+            tot_acc += sh_acc[s];
+        }
+        const float inv_rms = inversesqrt(tot_ss / float(p.k) + p.eps);
+        data_d[p.d_off + t * p.d_nb1 + row] = tot_acc * inv_rms;
+    }
+}

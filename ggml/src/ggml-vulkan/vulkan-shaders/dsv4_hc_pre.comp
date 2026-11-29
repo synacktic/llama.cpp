@@ -29,11 +29,22 @@ layout(push_constant) uniform parameter
     uint d_offset;
 
     float scale;
+
+    uint s_stride;
+    uint nbb0;
+    uint s_offset;
+    uint b_offset;
+    float affine_scale;
+    float affine_bias;
 };
 
 layout(binding = 0, std430) readonly buffer X { float data_x[]; };
 layout(binding = 1, std430) readonly buffer W { float data_w[]; };
 layout(binding = 2, std430) writeonly buffer D { float data_d[]; };
+#ifdef AFFINE
+layout(binding = 3, std430) readonly buffer S { float data_s[]; };
+layout(binding = 4, std430) readonly buffer B { float data_b[]; };
+#endif
 
 const uint hc = 4;
 
@@ -45,7 +56,12 @@ void main() {
 
     if (GATED == 0) {
         if (tid < hc) {
-            w[tid] = data_w[w_offset + tid * nbw0 + it * nbw1];
+            float wv = data_w[w_offset + tid * nbw0 + it * nbw1];
+#ifdef AFFINE
+            wv = wv * data_s[s_offset + tid * s_stride] + data_b[b_offset + tid * nbb0];
+            wv = (1.0f / (1.0f + exp(-wv))) * affine_scale + affine_bias;
+#endif
+            w[tid] = wv;
         }
         barrier();
     }

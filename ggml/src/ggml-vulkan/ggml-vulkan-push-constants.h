@@ -59,6 +59,7 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float swiglu_limit;
 };
 
 struct vk_mat_vec_p021_push_constants {
@@ -254,6 +255,13 @@ struct vk_op_dsv4_hc_pre_push_constants {
     uint32_t d_offset;
 
     float scale;
+
+    uint32_t s_stride;
+    uint32_t nbb0;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    float    affine_scale;
+    float    affine_bias;
 };
 
 struct vk_op_dsv4_hc_post_push_constants {
@@ -275,6 +283,25 @@ struct vk_op_dsv4_hc_post_push_constants {
     uint32_t gate;
     float    gate_scale_in;
     float    gate_scale_out;
+
+    uint32_t s_stride;
+    uint32_t nbb0;
+    uint32_t s_offset;
+    uint32_t b_offset;
+    float    gate_bias_out;
+};
+
+struct vk_op_rms_norm_mul_mat_f32_push_constants {
+    uint32_t k;
+    uint32_t m;
+    uint32_t T;
+    uint32_t x_nb1;
+    uint32_t w_nb1;
+    uint32_t d_nb1;
+    uint32_t x_off;
+    uint32_t w_off;
+    uint32_t d_off;
+    float    eps;
 };
 
 struct vk_op_depth_mix_push_constants {

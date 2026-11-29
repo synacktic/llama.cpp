@@ -48,6 +48,7 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    float swiglu_limit;
 #endif
 } p;
 
@@ -112,6 +113,19 @@ layout (constant_id = 1) const uint NUM_ROWS = 1;
 layout (constant_id = 2) const uint NUM_COLS = 1;
 
 #ifdef FUSE_SWIGLU
+FLOAT_TYPE swiglu_eval(FLOAT_TYPE g, FLOAT_TYPE u) {
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_SWIGLU_CLAMP) != 0) {
+#ifdef MUL_MAT_ID
+        const FLOAT_TYPE lim = FLOAT_TYPE(p.situ_limit);
+#else
+        const FLOAT_TYPE lim = FLOAT_TYPE(p.swiglu_limit);
+#endif
+        g = min(g, lim);
+        u = clamp(u, -lim, lim);
+    }
+    return (g / (FLOAT_TYPE(1.0f) + exp(-g))) * u;
+}
+
 #ifdef USE_SUBGROUP_ADD_NO_SHMEM
 void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE temp_up[NUM_COLS][NUM_ROWS], const in uint32_t d_offset, const in uint32_t first_row, const in uint32_t num_rows, const in uint32_t tid) {
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
@@ -124,9 +138,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE t
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                const FLOAT_TYPE g = temp[j][n];
-                const FLOAT_TYPE u = temp_up[j][n];
-                FLOAT_TYPE val = (g / (FLOAT_TYPE(1.0f) + exp(-g))) * u;
+                FLOAT_TYPE val = swiglu_eval(temp[j][n], temp_up[j][n]);
 #ifdef MUL_MAT_ID
                 if (expert_skip) {
                     val = FLOAT_TYPE(0);
@@ -168,7 +180,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp_up[NUM_C
                     g += tmpsh[j][n][s];
                     u += tmpsh_up[j][n][s];
                 }
-                FLOAT_TYPE val = (g / (FLOAT_TYPE(1.0f) + exp(-g))) * u;
+                FLOAT_TYPE val = swiglu_eval(g, u);
 #ifdef MUL_MAT_ID
                 if (expert_skip) {
                     val = FLOAT_TYPE(0);
@@ -200,9 +212,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp_up[NUM_C
     if (tid == 0) {
         [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
             [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-                const FLOAT_TYPE g = tmpsh[j][n][0];
-                const FLOAT_TYPE u = tmpsh_up[j][n][0];
-                FLOAT_TYPE val = (g / (FLOAT_TYPE(1.0f) + exp(-g))) * u;
+                FLOAT_TYPE val = swiglu_eval(tmpsh[j][n][0], tmpsh_up[j][n][0]);
 #ifdef MUL_MAT_ID
                 if (expert_skip) {
                     val = FLOAT_TYPE(0);

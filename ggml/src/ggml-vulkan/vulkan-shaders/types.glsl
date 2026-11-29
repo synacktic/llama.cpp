@@ -555,6 +555,7 @@ struct block_iq1_m_packed64 {
 #define IQ1S_DELTA 0.125f
 #define IQ1M_DELTA 0.125f
 
+#if !defined(USE_IQ_LUT_BUF)
 // Packed IQ1S grid where every 2 vec8 are encoded on 32 bits (2 bits per coordinate).
 const uint[1024] iq1s_grid_const = {
     0xfffdffff, 0xfff7fff0, 0xffccfff5, 0xffdfffc0, 0xffd7ffdd, 0xff30ffd5, 0xff03ff0c, 0xff10ff01,
@@ -951,7 +952,9 @@ const uint32_t[2048] iq1s_grid_gpu_const = {
 };
 #endif
 
+#if !(defined(MMQ) && defined(NEEDS_IQ1S_GRID_GPU))
 shared uint16_t iq1s_grid[2048];
+#endif
 #if defined(NEEDS_IQ1S_GRID_GPU)
 shared uint32_t iq1s_grid_gpu[2048];
 #endif
@@ -961,6 +964,7 @@ shared uint32_t iq1s_grid_gpu[2048];
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
+#if !(defined(MMQ) && defined(NEEDS_IQ1S_GRID_GPU))
     [[unroll]] for (uint i = 0; i < iq1s_grid_const.length(); i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
         if (iq1s_grid_const.length() % wgsize.x == 0 || idx < iq1s_grid_const.length()) {
@@ -969,8 +973,9 @@ void init_iq_shmem(uvec3 wgsize)
             iq1s_grid[2*idx+1] = g.y;
         }
     }
+#endif
 #if defined(NEEDS_IQ1S_GRID_GPU)
-    [[unroll]] for (uint i = 0; i < iq1s_grid_gpu_const.length(); i += wgsize.x) {
+    for (uint i = 0; i < iq1s_grid_gpu_const.length(); i += wgsize.x) {
         uint idx = i + gl_LocalInvocationIndex.x;
         if (iq1s_grid_gpu_const.length() % wgsize.x == 0 || idx < iq1s_grid_gpu_const.length()) {
             iq1s_grid_gpu[idx] = iq1s_grid_gpu_const[idx];
@@ -980,14 +985,15 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 #endif
 
 #if defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
 #if defined(DATA_A_IQ2_S)
 shared uvec2 iq2s_grid[1024];
-#elif defined(DATA_A_IQ2_XS)
+#elif defined(DATA_A_IQ2_XS) && !defined(USE_IQ_LUT_BUF)
 shared uvec2 iq2xs_grid[512];
-#else
+#elif defined(DATA_A_IQ2_XXS) && !defined(USE_IQ_LUT_BUF)
 shared uvec2 iq2xxs_grid[256];
 #endif
 #endif
@@ -1009,6 +1015,7 @@ struct block_iq2_xxs_packed16
 
 #if defined(DATA_A_IQ2_XXS)
 
+#if !defined(USE_IQ_LUT_BUF)
 const uvec2[256] iq2xxs_grid_const = {
     uvec2(0x08080808, 0x08080808), uvec2(0x0808082b, 0x08080808), uvec2(0x08081919, 0x08080808), uvec2(0x08082b08, 0x08080808),
     uvec2(0x08082b2b, 0x08080808), uvec2(0x08190819, 0x08080808), uvec2(0x08191908, 0x08080808), uvec2(0x082b0808, 0x08080808),
@@ -1089,6 +1096,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ2_XXS)
 #define QUANT_K QUANT_K_IQ2_XXS
@@ -1117,6 +1125,7 @@ struct block_iq2_xs_packed16
 
 #if defined(DATA_A_IQ2_XS)
 
+#if !defined(USE_IQ_LUT_BUF)
 const uvec2 iq2xs_grid_const[512] = {
     uvec2(0x08080808, 0x08080808), uvec2(0x0808082b, 0x08080808), uvec2(0x08081919, 0x08080808), uvec2(0x08082b08, 0x08080808),
     uvec2(0x08082b2b, 0x08080808), uvec2(0x08190819, 0x08080808), uvec2(0x08191908, 0x08080808), uvec2(0x0819192b, 0x08080808),
@@ -1253,7 +1262,7 @@ const uvec2 iq2xs_grid_const[512] = {
 void init_iq_shmem(uvec3 wgsize)
 {
     // copy the table into shared memory and sync
-    [[unroll]] for (uint i = 0; i < iq2xs_grid.length(); i += wgsize.x) {
+    for (uint i = 0; i < iq2xs_grid.length(); i += wgsize.x) {
         if (iq2xs_grid.length() % wgsize.x == 0 || i + gl_LocalInvocationIndex.x < iq2xs_grid_const.length()) {
             iq2xs_grid[i + gl_LocalInvocationIndex.x] = iq2xs_grid_const[i + gl_LocalInvocationIndex.x];
         }
@@ -1261,6 +1270,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ2_XS)
 #define QUANT_K QUANT_K_IQ2_XS

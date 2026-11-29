@@ -37,6 +37,12 @@ layout(push_constant) uniform parameter
     uint gate;               // post = gate_scale_out*sigmoid(gate_scale_in*p)
     float gate_scale_in;
     float gate_scale_out;
+
+    uint s_stride;
+    uint nbb0;
+    uint s_offset;
+    uint b_offset;
+    float gate_bias_out;
 };
 
 layout(binding = 0, std430) readonly buffer X { float data_x[]; };
@@ -44,6 +50,10 @@ layout(binding = 1, std430) readonly buffer R { float data_r[]; };
 layout(binding = 2, std430) readonly buffer P { float data_p[]; };
 layout(binding = 3, std430) readonly buffer C { float data_c[]; };
 layout(binding = 4, std430) writeonly buffer D { float data_d[]; };
+#ifdef AFFINE
+layout(binding = 5, std430) readonly buffer S { float data_s[]; };
+layout(binding = 6, std430) readonly buffer B { float data_b[]; };
+#endif
 
 const uint hc = 4;
 
@@ -56,7 +66,12 @@ void main() {
 
     if (tid < hc) {
         const float p = data_p[p_offset + tid * nbp0 + it * nbp1];
+#ifdef AFFINE
+        const float v = p * data_s[s_offset + tid * s_stride] + data_b[b_offset + tid * nbb0];
+        post_s[tid] = (1.0f / (1.0f + exp(-v))) * gate_scale_out + gate_bias_out;
+#else
         post_s[tid] = gate != 0 ? (1.0f / (1.0f + exp(-(p * gate_scale_in)))) * gate_scale_out : p;
+#endif
     }
     if (HAS_COMB == 1 && tid < hc * hc) {
         const uint idst = tid & 3;

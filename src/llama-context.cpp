@@ -22,6 +22,10 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 //
 // llama_context
@@ -3191,7 +3195,8 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         st.ids = ids;
     }
 
-    // group consecutive experts and copy them together
+    // Pass 1: collect uncached expert spans and prefetch them asynchronously from mmap
+    std::vector<std::pair<size_t, size_t>> host_uploads;
     for (int64_t first = 0; first < n_expert; ) {
         if (!st.used[first]) {
             first++;
@@ -3202,30 +3207,65 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
             last++;
         }
 
-        // the experts in the MoE cache are copied from device memory, the others are uploaded
         int64_t next = first;
         for (int64_t e = first; e <= last && lctx->moe_cache; ) {
-            const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
-            if (n == 0) {
+            if (!lctx->moe_cache->is_cached(backend, src, e)) {
                 e++;
                 continue;
             }
             if (next < e) {
-                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+                host_uploads.emplace_back((size_t) next * expert_size, (size_t) (e - next) * expert_size);
             }
-            e   += n;
+            while (e <= last && lctx->moe_cache->is_cached(backend, src, e)) {
+                e++;
+            }
             next = e;
         }
 
         // copy a bit extra to ensure there are no NaNs in the padding of the last expert, this is necessary for MMQ in the CUDA backend
-        const size_t offset  = next*expert_size;
+        const size_t offset  = (size_t) next * expert_size;
         const size_t padding = last < n_expert - 1 ? std::min<size_t>(expert_size, 512) : 0;
-        const size_t size    = (last + 1 - next)*expert_size + padding;
+        const size_t size    = (size_t) (last + 1 - next) * expert_size + padding;
         if (size > 0) {
-            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
+            host_uploads.emplace_back(offset, size);
         }
 
         first = last + 1;
+    }
+
+#if defined(__linux__)
+    if (!host_uploads.empty()) {
+        static const size_t page_sz = (size_t) sysconf(_SC_PAGESIZE);
+        for (const auto & [offset, size] : host_uploads) {
+            const uintptr_t addr = (uintptr_t) ((const uint8_t *) src->data + offset);
+            const uintptr_t aligned = addr & ~(uintptr_t)(page_sz - 1);
+            (void) madvise((void *) aligned, (addr - aligned) + size, MADV_WILLNEED);
+        }
+    }
+#endif
+
+    // Pass 2: batch all cached device-to-device copies before host uploads so UMA direct writes synchronize at most once
+    if (lctx->moe_cache) {
+        for (int64_t first = 0; first < n_expert; ) {
+            if (!st.used[first]) {
+                first++;
+                continue;
+            }
+            int64_t last = first;
+            while (last + 1 < n_expert && st.used[last + 1]) {
+                last++;
+            }
+            for (int64_t e = first; e <= last; ) {
+                const int64_t n = lctx->moe_cache->copy_experts(backend, src, dst, e, last);
+                e += (n > 0 ? n : 1);
+            }
+            first = last + 1;
+        }
+    }
+
+    // Pass 3: upload all uncached expert spans (on UMA host-visible coherent buffers, direct memcpy after single sync)
+    for (const auto & [offset, size] : host_uploads) {
+        ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
     }
 
     return true;
