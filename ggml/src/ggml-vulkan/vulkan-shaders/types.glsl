@@ -1584,7 +1584,7 @@ void init_iq_shmem(uvec3 wgsize)
 #endif
 #endif
 
-#if defined(DATA_A_IQ3_XXS) || defined(DATA_A_IQ3_S)
+#if defined(DATA_A_IQ3_XXS) || (defined(DATA_A_IQ3_S) && !defined(USE_IQ_LUT_BUF))
 #if defined(DATA_A_IQ3_S)
 shared uint32_t iq3s_grid[512];
 #else
@@ -1689,6 +1689,7 @@ struct block_iq3_s_packed16
 
 #if defined(DATA_A_IQ3_S)
 
+#if !defined(USE_IQ_LUT_BUF)
 const uint32_t iq3s_grid_const[512] = {
     0x01010101, 0x01010103, 0x01010105, 0x0101010b, 0x0101010f, 0x01010301, 0x01010303, 0x01010305,
     0x01010309, 0x0101030d, 0x01010501, 0x01010503, 0x0101050b, 0x01010707, 0x01010901, 0x01010905,
@@ -1769,6 +1770,7 @@ void init_iq_shmem(uvec3 wgsize)
     barrier();
 }
 #endif
+#endif // !defined(USE_IQ_LUT_BUF)
 
 #if defined(DATA_A_IQ3_S)
 #define QUANT_K QUANT_K_IQ3_S

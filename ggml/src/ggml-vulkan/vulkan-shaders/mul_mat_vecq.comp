@@ -5,7 +5,7 @@
 
 #define MMQ
 #define NEEDS_IQ1S_GRID_GPU
-#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S)
+#if defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_S)
 #define USE_IQ_LUT_BUF
 #endif
 #define KVALUES_IQ4NL_I8
@@ -27,11 +27,13 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 #elif defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K) || defined(DATA_A_Q6_K)
 #define K_PER_ITER 32
 #define MMVQ_K32 1
+#elif defined(DATA_A_Q8_0)
+#define K_PER_ITER 32
 #elif defined(DATA_A_Q2_0) || defined(DATA_A_QUANT_K)
 #define K_PER_ITER 16
 #elif defined(DATA_A_QUANT_LEGACY) || defined(DATA_A_MXFP4)
 #define K_PER_ITER 8
-#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#elif defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
 #define K_PER_ITER 32
 #else
 #error unimplemented
@@ -39,22 +41,7 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset;
 
-#if defined(DATA_A_Q3_K)
-#if defined(Q3_K_K32)
-int32_t cache_b_qs_q3k[2][4];
-float   cache_b_ds_q3k[2];
-int32_t cache_b_sum_q3k[2];
-#else
-int32_t cache_b_qs_q3k[4][4];
-float   cache_b_ds_q3k[4];
-int32_t cache_b_sum_q3k[4];
-#endif
-#elif defined(MMVQ_K32)
-#if !defined(DATA_A_Q6_K)
-int32_t cache_b_qs_k32[2][4];
-vec2    cache_b_ds_k32[2];
-#endif
-#elif !defined(DATA_A_IQ4_XS) && !defined(DATA_A_IQ4_NL)
+#if !defined(DATA_A_Q3_K) && !defined(MMVQ_K32) && !defined(DATA_A_Q8_0) && !defined(DATA_A_IQ3_S) && !defined(DATA_A_IQ4_XS) && !defined(DATA_A_IQ4_NL)
 int32_t cache_b_qs[K_PER_ITER / 4];
 vec2 cache_b_ds;
 #if defined(DATA_A_IQ1_M)
@@ -73,9 +60,13 @@ int32_t cache_b_sum4[4];
 #undef MMVQ_GET_DM
 #undef MMVQ_REPACK
 #undef MMVQ_LOAD_Q3K
+#undef MMVQ_Q3K_LOAD_HDR
+#undef MMVQ_QK45_LOAD
 #undef MMVQ_LOAD_Q6K
 #undef MMVQ_Q6K_UNPACK
 #undef MMVQ_IQ4_UNPACK
+#undef MMVQ_Q8_0_UNPACK
+#undef MMVQ_IQ3S_UNPACK
 #define MMVQ_FUNCS_SECOND_PASS
 #define MMVQ_DOT_FN mmvq_dot_product_up
 #define MMVQ_DATA_A data_a2
@@ -85,9 +76,13 @@ int32_t cache_b_sum4[4];
 #define MMVQ_GET_DM get_dm_up
 #define MMVQ_REPACK repack_up
 #define MMVQ_LOAD_Q3K load_q3k_u32x4_up
+#define MMVQ_Q3K_LOAD_HDR q3k_load_hdr_up
+#define MMVQ_QK45_LOAD qk45_load_row_up
 #define MMVQ_LOAD_Q6K load_q6k_u32x4_up
 #define MMVQ_Q6K_UNPACK q6k_unpack_row_up
 #define MMVQ_IQ4_UNPACK iq4_unpack_row_up
+#define MMVQ_Q8_0_UNPACK q8_0_unpack_row_up
+#define MMVQ_IQ3S_UNPACK iq3s_unpack_row_up
 #include "mul_mat_vecq_funcs.glsl"
 #undef MMVQ_FUNCS_SECOND_PASS
 #endif
@@ -204,123 +199,251 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
         }
 #endif
     }
+#elif defined(DATA_A_Q3_K)
+#if defined(Q3_K_K32)
+    const uint lane_in_blk = (col >> 5u) & 7u;
+    const uint half128 = lane_in_blk >> 2u;
+    const uint s_pair  = (lane_in_blk >> 1u) & 1u;
+    const uint half16  = lane_in_blk & 1u;
+    const uint col_blk = (col & ~255u) / QUANT_K_Q8_1 + b_offset + (half128 << 2u) + (s_pair << 1u);
+#define Q3K_U_CNT 2u
+#define Q3K_S_FROM_U(u) ((s_pair << 1u) | (u))
+#else
+    const uint lane_in_blk = (col >> 6u) & 3u;
+    const uint half128 = lane_in_blk >> 1u;
+    const uint half16  = lane_in_blk & 1u;
+    const uint col_blk = (col & ~255u) / QUANT_K_Q8_1 + b_offset + (half128 << 2u);
+#define Q3K_U_CNT 4u
+#define Q3K_S_FROM_U(u) (u)
+#endif
+    uint ibi = first_row * p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint a_block_idx = (ibi + (col & ~255u)) / QUANT_K_Q8_1 + a_offset;
+        ibi += p.ncols;
+        uvec4 qs, hmask;
+        uint sc0, sc1, sc2;
+        float d_val;
+        q3k_load_hdr(a_block_idx, half128, half16, qs, hmask, sc0, sc1, sc2, d_val);
+        [[unroll]] for (uint u = 0u; u < Q3K_U_CNT; ++u) {
+            const uint s = Q3K_S_FROM_U(u);
+            const uint qs_shift = s << 1u;
+            const uint hm_shift = (half128 << 2u) + s;
+            const int32_t v0 = int32_t(((((qs.x >> qs_shift) & 0x03030303u) | (((hmask.x >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const int32_t v1 = int32_t(((((qs.y >> qs_shift) & 0x03030303u) | (((hmask.y >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const int32_t v2 = int32_t(((((qs.z >> qs_shift) & 0x03030303u) | (((hmask.z >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const int32_t v3 = int32_t(((((qs.w >> qs_shift) & 0x03030303u) | (((hmask.w >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const uint is = (half128 << 3u) | (s << 1u) | half16;
+            const uint s0_w = (s >= 2u) ? sc1 : sc0;
+            const uint byte_sh = (is & 3u) << 3u;
+            const uint s0_b = (s0_w >> byte_sh) & 0xFFu;
+            const uint s1_b = (sc2  >> byte_sh) & 0xFFu;
+            const int  sc   = int(((s0_b >> (4u * half128)) & 0xFu) |
+                                  (((s1_b >> (2u * (is >> 2u))) & 0x3u) << 4u)) - 32;
+            const float ds = d_val * float(sc);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint b_blk   = (j * p.batch_stride_b) / QUANT_K_Q8_1 + col_blk + u;
+                const uint b_outer = b_blk >> 2u;
+                const uint b_inner = b_blk & 3u;
+                const uint qs_base = (b_inner << 3u) + (half16 << 2u);
+                const float bd     = float(data_b[b_outer].ds[b_inner].x);
+                const int32_t q_sum = dotPacked4x8EXT(v0, data_b[b_outer].qs[qs_base + 0u])
+                                    + dotPacked4x8EXT(v1, data_b[b_outer].qs[qs_base + 1u])
+                                    + dotPacked4x8EXT(v2, data_b[b_outer].qs[qs_base + 2u])
+                                    + dotPacked4x8EXT(v3, data_b[b_outer].qs[qs_base + 3u]);
+                temp[j][n] += FLOAT_TYPE(ds * bd * float(q_sum));
+            }
+        }
+#ifdef FUSE_SWIGLU
+        q3k_load_hdr_up(a_block_idx, half128, half16, qs, hmask, sc0, sc1, sc2, d_val);
+        [[unroll]] for (uint u = 0u; u < Q3K_U_CNT; ++u) {
+            const uint s = Q3K_S_FROM_U(u);
+            const uint qs_shift = s << 1u;
+            const uint hm_shift = (half128 << 2u) + s;
+            const int32_t v0 = int32_t(((((qs.x >> qs_shift) & 0x03030303u) | (((hmask.x >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const int32_t v1 = int32_t(((((qs.y >> qs_shift) & 0x03030303u) | (((hmask.y >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const int32_t v2 = int32_t(((((qs.z >> qs_shift) & 0x03030303u) | (((hmask.z >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const int32_t v3 = int32_t(((((qs.w >> qs_shift) & 0x03030303u) | (((hmask.w >> hm_shift) & 0x01010101u) << 2u)) + 0x7C7C7C7Cu) ^ 0x80808080u);
+            const uint is = (half128 << 3u) | (s << 1u) | half16;
+            const uint s0_w = (s >= 2u) ? sc1 : sc0;
+            const uint byte_sh = (is & 3u) << 3u;
+            const uint s0_b = (s0_w >> byte_sh) & 0xFFu;
+            const uint s1_b = (sc2  >> byte_sh) & 0xFFu;
+            const int  sc   = int(((s0_b >> (4u * half128)) & 0xFu) |
+                                  (((s1_b >> (2u * (is >> 2u))) & 0x3u) << 4u)) - 32;
+            const float ds = d_val * float(sc);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint b_blk   = (j * p.batch_stride_b) / QUANT_K_Q8_1 + col_blk + u;
+                const uint b_outer = b_blk >> 2u;
+                const uint b_inner = b_blk & 3u;
+                const uint qs_base = (b_inner << 3u) + (half16 << 2u);
+                const float bd     = float(data_b[b_outer].ds[b_inner].x);
+                const int32_t q_sum = dotPacked4x8EXT(v0, data_b[b_outer].qs[qs_base + 0u])
+                                    + dotPacked4x8EXT(v1, data_b[b_outer].qs[qs_base + 1u])
+                                    + dotPacked4x8EXT(v2, data_b[b_outer].qs[qs_base + 2u])
+                                    + dotPacked4x8EXT(v3, data_b[b_outer].qs[qs_base + 3u]);
+                temp_up[j][n] += FLOAT_TYPE(ds * bd * float(q_sum));
+            }
+        }
+#endif
+    }
+#undef Q3K_U_CNT
+#undef Q3K_S_FROM_U
+#elif defined(DATA_A_Q4_K) || defined(DATA_A_Q5_K)
+    const uint lane_in_blk = (col >> 5u) & 7u;
+    const uint chunk64 = lane_in_blk >> 1u;
+    const uint half16  = lane_in_blk & 1u;
+    const uint col_blk = (col & ~255u) / QUANT_K_Q8_1 + b_offset + (chunk64 << 1u);
+
+    uint ibi = first_row * p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint a_block_idx = (ibi + (col & ~255u)) / QUANT_K_Q8_1 + a_offset;
+        ibi += p.ncols;
+        uvec4 qs;
+#if defined(DATA_A_Q5_K)
+        uvec4 qh;
+#endif
+        vec2 dm;
+        uvec3 scales;
+#if defined(DATA_A_Q5_K)
+        qk45_load_row(a_block_idx, chunk64, half16, qs, qh, dm, scales);
+#else
+        qk45_load_row(a_block_idx, chunk64, half16, qs, dm, scales);
+#endif
+        [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+            const uint qs_shift = s << 2u;
+            uint32_t v0 = (qs.x >> qs_shift) & 0x0F0F0F0Fu;
+            uint32_t v1 = (qs.y >> qs_shift) & 0x0F0F0F0Fu;
+            uint32_t v2 = (qs.z >> qs_shift) & 0x0F0F0F0Fu;
+            uint32_t v3 = (qs.w >> qs_shift) & 0x0F0F0F0Fu;
+#if defined(DATA_A_Q5_K)
+            const uint qh_shift = (chunk64 << 1u) | s;
+            v0 |= ((qh.x >> qh_shift) & 0x01010101u) << 4u;
+            v1 |= ((qh.y >> qh_shift) & 0x01010101u) << 4u;
+            v2 |= ((qh.z >> qh_shift) & 0x01010101u) << 4u;
+            v3 |= ((qh.w >> qh_shift) & 0x01010101u) << 4u;
+#endif
+            const uint is = (chunk64 << 1u) | s;
+            const uint scalesoffs = (is & 3u) << 3u;
+            const uint scidx0 = (is < 4u) ? 0u : 2u;
+            const uint scidxshift1 = (is < 4u) ? scalesoffs : scalesoffs + 2u;
+            const uint mbidx0 = (is < 4u) ? 1u : 2u;
+            const uint mbidxshift0 = (is < 4u) ? scalesoffs : scalesoffs + 4u;
+            const uint sc    = ((scales[scidx0] >> scalesoffs)  & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u);
+            const uint mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> scidxshift1) & 0x30u);
+            const float dsc    = dm.x * float(sc);
+            const float dm_neg = -0.5f * dm.y * float(mbyte);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint b_blk   = (j * p.batch_stride_b) / QUANT_K_Q8_1 + col_blk + s;
+                const uint b_outer = b_blk >> 2u;
+                const uint b_inner = b_blk & 3u;
+                const uint qs_base = (b_inner << 3u) + (half16 << 2u);
+                const vec2 bd      = vec2(data_b[b_outer].ds[b_inner]);
+                const int32_t q_sum = dotPacked4x8EXT(int32_t(v0), data_b[b_outer].qs[qs_base + 0u])
+                                    + dotPacked4x8EXT(int32_t(v1), data_b[b_outer].qs[qs_base + 1u])
+                                    + dotPacked4x8EXT(int32_t(v2), data_b[b_outer].qs[qs_base + 2u])
+                                    + dotPacked4x8EXT(int32_t(v3), data_b[b_outer].qs[qs_base + 3u]);
+                temp[j][n] += FLOAT_TYPE(bd.x * dsc * float(q_sum) + dm_neg * bd.y);
+            }
+        }
+#ifdef FUSE_SWIGLU
+#if defined(DATA_A_Q5_K)
+        qk45_load_row_up(a_block_idx, chunk64, half16, qs, qh, dm, scales);
+#else
+        qk45_load_row_up(a_block_idx, chunk64, half16, qs, dm, scales);
+#endif
+        [[unroll]] for (uint s = 0u; s < 2u; ++s) {
+            const uint qs_shift = s << 2u;
+            uint32_t v0 = (qs.x >> qs_shift) & 0x0F0F0F0Fu;
+            uint32_t v1 = (qs.y >> qs_shift) & 0x0F0F0F0Fu;
+            uint32_t v2 = (qs.z >> qs_shift) & 0x0F0F0F0Fu;
+            uint32_t v3 = (qs.w >> qs_shift) & 0x0F0F0F0Fu;
+#if defined(DATA_A_Q5_K)
+            const uint qh_shift = (chunk64 << 1u) | s;
+            v0 |= ((qh.x >> qh_shift) & 0x01010101u) << 4u;
+            v1 |= ((qh.y >> qh_shift) & 0x01010101u) << 4u;
+            v2 |= ((qh.z >> qh_shift) & 0x01010101u) << 4u;
+            v3 |= ((qh.w >> qh_shift) & 0x01010101u) << 4u;
+#endif
+            const uint is = (chunk64 << 1u) | s;
+            const uint scalesoffs = (is & 3u) << 3u;
+            const uint scidx0 = (is < 4u) ? 0u : 2u;
+            const uint scidxshift1 = (is < 4u) ? scalesoffs : scalesoffs + 2u;
+            const uint mbidx0 = (is < 4u) ? 1u : 2u;
+            const uint mbidxshift0 = (is < 4u) ? scalesoffs : scalesoffs + 4u;
+            const uint sc    = ((scales[scidx0] >> scalesoffs)  & 0xFu) | ((scales[0] >> scidxshift1) & 0x30u);
+            const uint mbyte = ((scales[mbidx0] >> mbidxshift0) & 0xFu) | ((scales[1] >> scidxshift1) & 0x30u);
+            const float dsc    = dm.x * float(sc);
+            const float dm_neg = -0.5f * dm.y * float(mbyte);
+            [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+                const uint b_blk   = (j * p.batch_stride_b) / QUANT_K_Q8_1 + col_blk + s;
+                const uint b_outer = b_blk >> 2u;
+                const uint b_inner = b_blk & 3u;
+                const uint qs_base = (b_inner << 3u) + (half16 << 2u);
+                const vec2 bd      = vec2(data_b[b_outer].ds[b_inner]);
+                const int32_t q_sum = dotPacked4x8EXT(int32_t(v0), data_b[b_outer].qs[qs_base + 0u])
+                                    + dotPacked4x8EXT(int32_t(v1), data_b[b_outer].qs[qs_base + 1u])
+                                    + dotPacked4x8EXT(int32_t(v2), data_b[b_outer].qs[qs_base + 2u])
+                                    + dotPacked4x8EXT(int32_t(v3), data_b[b_outer].qs[qs_base + 3u]);
+                temp_up[j][n] += FLOAT_TYPE(bd.x * dsc * float(q_sum) + dm_neg * bd.y);
+            }
+        }
+#endif
+    }
+#elif defined(DATA_A_Q8_0) || defined(DATA_A_IQ3_S)
+    const uint col_blk = col / QUANT_K_Q8_1 + b_offset;
+    uint ibi = first_row * p.ncols;
+    [[unroll]] for (uint n = 0; n < num_rows; ++n) {
+        const uint a_block_idx = (ibi + col) / QUANT_K_Q8_1 + a_offset;
+        ibi += p.ncols;
+        i32vec4 w0, w1;
+        float d;
+#if defined(DATA_A_Q8_0)
+        q8_0_unpack_row(a_block_idx, w0, w1, d);
+#else
+        iq3s_unpack_row(a_block_idx, w0, w1, d);
+#endif
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b_blk   = (j * p.batch_stride_b) / QUANT_K_Q8_1 + col_blk;
+            const uint b_outer = b_blk >> 2u;
+            const uint b_inner = b_blk & 3u;
+            const uint qs_base = b_inner << 3u;
+            const float bd     = float(data_b[b_outer].ds[b_inner].x);
+            const int32_t q_sum = dotPacked4x8EXT(w0.x, data_b[b_outer].qs[qs_base + 0u])
+                                + dotPacked4x8EXT(w0.y, data_b[b_outer].qs[qs_base + 1u])
+                                + dotPacked4x8EXT(w0.z, data_b[b_outer].qs[qs_base + 2u])
+                                + dotPacked4x8EXT(w0.w, data_b[b_outer].qs[qs_base + 3u])
+                                + dotPacked4x8EXT(w1.x, data_b[b_outer].qs[qs_base + 4u])
+                                + dotPacked4x8EXT(w1.y, data_b[b_outer].qs[qs_base + 5u])
+                                + dotPacked4x8EXT(w1.z, data_b[b_outer].qs[qs_base + 6u])
+                                + dotPacked4x8EXT(w1.w, data_b[b_outer].qs[qs_base + 7u]);
+            temp[j][n] += FLOAT_TYPE(bd * d * float(q_sum));
+        }
+#ifdef FUSE_SWIGLU
+#if defined(DATA_A_Q8_0)
+        q8_0_unpack_row_up(a_block_idx, w0, w1, d);
+#else
+        iq3s_unpack_row_up(a_block_idx, w0, w1, d);
+#endif
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            const uint b_blk   = (j * p.batch_stride_b) / QUANT_K_Q8_1 + col_blk;
+            const uint b_outer = b_blk >> 2u;
+            const uint b_inner = b_blk & 3u;
+            const uint qs_base = b_inner << 3u;
+            const float bd     = float(data_b[b_outer].ds[b_inner].x);
+            const int32_t q_sum = dotPacked4x8EXT(w0.x, data_b[b_outer].qs[qs_base + 0u])
+                                + dotPacked4x8EXT(w0.y, data_b[b_outer].qs[qs_base + 1u])
+                                + dotPacked4x8EXT(w0.z, data_b[b_outer].qs[qs_base + 2u])
+                                + dotPacked4x8EXT(w0.w, data_b[b_outer].qs[qs_base + 3u])
+                                + dotPacked4x8EXT(w1.x, data_b[b_outer].qs[qs_base + 4u])
+                                + dotPacked4x8EXT(w1.y, data_b[b_outer].qs[qs_base + 5u])
+                                + dotPacked4x8EXT(w1.z, data_b[b_outer].qs[qs_base + 6u])
+                                + dotPacked4x8EXT(w1.w, data_b[b_outer].qs[qs_base + 7u]);
+            temp_up[j][n] += FLOAT_TYPE(bd * d * float(q_sum));
+        }
+#endif
+    }
 #else
     [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
-#if defined(DATA_A_Q3_K)
-#if defined(Q3_K_K32)
-        const uint lane_in_blk = (col >> 5u) & 7u;
-        const uint half128 = lane_in_blk >> 2u;
-        const uint s_pair  = (lane_in_blk >> 1u) & 1u;
-        const uint half16  = lane_in_blk & 1u;
-        const uint b_base_blk = (j * p.batch_stride_b + (col & ~255u)) / QUANT_K_Q8_1 + b_offset + (half128 << 2u) + (s_pair << 1u);
-        [[unroll]] for (uint u = 0u; u < 2u; ++u) {
-            const uint b_blk = b_base_blk + u;
-            const uint b_outer = b_blk >> 2u;
-            const uint b_inner = b_blk & 3u;
-            cache_b_ds_q3k[u] = float(data_b[b_outer].ds[b_inner].x);
-            const uint qs_base = (b_inner << 3u) + (half16 << 2u);
-            const int32_t q0 = data_b[b_outer].qs[qs_base + 0u];
-            const int32_t q1 = data_b[b_outer].qs[qs_base + 1u];
-            const int32_t q2 = data_b[b_outer].qs[qs_base + 2u];
-            const int32_t q3 = data_b[b_outer].qs[qs_base + 3u];
-            cache_b_qs_q3k[u][0] = q0;
-            cache_b_qs_q3k[u][1] = q1;
-            cache_b_qs_q3k[u][2] = q2;
-            cache_b_qs_q3k[u][3] = q3;
-            cache_b_sum_q3k[u] = dotPacked4x8EXT(0x01010101, q0)
-                               + dotPacked4x8EXT(0x01010101, q1)
-                               + dotPacked4x8EXT(0x01010101, q2)
-                               + dotPacked4x8EXT(0x01010101, q3);
-        }
-#else
-        const uint lane_in_blk = (col >> 6u) & 3u;
-        const uint half128 = lane_in_blk >> 1u;
-        const uint half16  = lane_in_blk & 1u;
-        const uint b_base_blk = (j * p.batch_stride_b + (col & ~255u)) / QUANT_K_Q8_1 + b_offset + (half128 << 2u);
-        [[unroll]] for (uint s = 0u; s < 4u; ++s) {
-            const uint b_blk = b_base_blk + s;
-            const uint b_outer = b_blk >> 2u;
-            const uint b_inner = b_blk & 3u;
-            cache_b_ds_q3k[s] = float(data_b[b_outer].ds[b_inner].x);
-            const uint qs_base = (b_inner << 3u) + (half16 << 2u);
-            const int32_t q0 = data_b[b_outer].qs[qs_base + 0u];
-            const int32_t q1 = data_b[b_outer].qs[qs_base + 1u];
-            const int32_t q2 = data_b[b_outer].qs[qs_base + 2u];
-            const int32_t q3 = data_b[b_outer].qs[qs_base + 3u];
-            cache_b_qs_q3k[s][0] = q0;
-            cache_b_qs_q3k[s][1] = q1;
-            cache_b_qs_q3k[s][2] = q2;
-            cache_b_qs_q3k[s][3] = q3;
-            cache_b_sum_q3k[s] = dotPacked4x8EXT(0x01010101, q0)
-                               + dotPacked4x8EXT(0x01010101, q1)
-                               + dotPacked4x8EXT(0x01010101, q2)
-                               + dotPacked4x8EXT(0x01010101, q3);
-        }
-#endif
-
-        uint ibi = first_row * p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint a_block_idx = (ibi + (col & ~255u)) / QUANT_K_Q8_1 + a_offset;
-            ibi += p.ncols;
-
-            temp[j][n] += mmvq_dot_product(a_block_idx, lane_in_blk);
-#ifdef FUSE_SWIGLU
-            temp_up[j][n] += mmvq_dot_product_up(a_block_idx, lane_in_blk);
-#endif
-        }
-#elif defined(MMVQ_K32)
-        const uint lane_in_blk = (col >> 5u) & 7u;
-        const uint b_base_blk = (j * p.batch_stride_b + (col & ~255u)) / QUANT_K_Q8_1 + b_offset;
-#if defined(DATA_A_Q6_K)
-        const uint half128 = lane_in_blk >> 2u;
-        const uint sub4    = lane_in_blk & 3u;
-        const uint half16  = sub4 & 1u;
-        [[unroll]] for (uint s = 0u; s < 2u; ++s) {
-            const uint b_blk = b_base_blk + (half128 << 2u) + (s << 1u) + (sub4 >> 1u);
-            const uint b_outer = b_blk >> 2u;
-            const uint b_inner = b_blk & 3u;
-            cache_b_ds_k32[s] = vec2(data_b[b_outer].ds[b_inner]);
-            const uint qs_base = (b_inner << 3u) + (half16 << 2u);
-            const int32_t q0 = data_b[b_outer].qs[qs_base + 0u];
-            const int32_t q1 = data_b[b_outer].qs[qs_base + 1u];
-            const int32_t q2 = data_b[b_outer].qs[qs_base + 2u];
-            const int32_t q3 = data_b[b_outer].qs[qs_base + 3u];
-            cache_b_qs_k32[s][0] = q0;
-            cache_b_qs_k32[s][1] = q1;
-            cache_b_qs_k32[s][2] = q2;
-            cache_b_qs_k32[s][3] = q3;
-            cache_b_sum_k32[s] = dotPacked4x8EXT(0x01010101, q0)
-                               + dotPacked4x8EXT(0x01010101, q1)
-                               + dotPacked4x8EXT(0x01010101, q2)
-                               + dotPacked4x8EXT(0x01010101, q3);
-        }
-#else // Q4_K / Q5_K
-        const uint chunk64 = lane_in_blk >> 1u;
-        const uint half16  = lane_in_blk & 1u;
-        [[unroll]] for (uint s = 0u; s < 2u; ++s) {
-            const uint b_blk = b_base_blk + (chunk64 << 1u) + s;
-            const uint b_outer = b_blk >> 2u;
-            const uint b_inner = b_blk & 3u;
-            cache_b_ds_k32[s] = vec2(data_b[b_outer].ds[b_inner]);
-            const uint qs_base = (b_inner << 3u) + (half16 << 2u);
-            cache_b_qs_k32[s][0] = data_b[b_outer].qs[qs_base + 0u];
-            cache_b_qs_k32[s][1] = data_b[b_outer].qs[qs_base + 1u];
-            cache_b_qs_k32[s][2] = data_b[b_outer].qs[qs_base + 2u];
-            cache_b_qs_k32[s][3] = data_b[b_outer].qs[qs_base + 3u];
-        }
-#endif
-
-        uint ibi = first_row * p.ncols;
-        [[unroll]] for (uint n = 0; n < num_rows; ++n) {
-            const uint a_block_idx = (ibi + (col & ~255u)) / QUANT_K_Q8_1 + a_offset;
-            ibi += p.ncols;
-
-            temp[j][n] += mmvq_dot_product(a_block_idx, lane_in_blk);
-#ifdef FUSE_SWIGLU
-            temp_up[j][n] += mmvq_dot_product_up(a_block_idx, lane_in_blk);
-#endif
-        }
-#else
         // Preload data_b block
         const uint b_block_idx = (j*p.batch_stride_b + col) / QUANT_K_Q8_1 + b_offset;
         const uint b_block_idx_outer = b_block_idx / 4;
@@ -376,7 +499,6 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
             temp_up[j][n] += mmvq_dot_product_up(a_block_idx, b_qs_idx);
 #endif
         }
-#endif
     }
 #endif
 }
@@ -415,7 +537,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 #endif
     uint col = tid * K_PER_ITER;
 #ifdef FUSE_SWIGLU
-#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
     for (uint i = 0; i < num_iters; ++i) {
         iter(temp, temp_up, first_row, num_rows, col, b_qs_idx);
         col += col_stride;
@@ -442,7 +564,7 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
 
     reduce_result(temp, temp_up, d_offset, first_row, num_rows, tid);
 #else
-#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
+#if (defined(DATA_A_QUANT_K) && (defined(USE_SUBGROUP_ADD) || defined(DATA_A_Q3_K) || defined(MMVQ_K32))) || defined(DATA_A_Q8_0) || defined(DATA_A_IQ1_S) || defined(DATA_A_IQ1_M) || defined(DATA_A_IQ2_XXS) || defined(DATA_A_IQ2_XS) || defined(DATA_A_IQ2_S) || defined(DATA_A_IQ3_S) || defined(DATA_A_IQ4_XS) || defined(DATA_A_IQ4_NL)
     // Keep K-quant & IQ1/IQ2/IQ4 shaders compact (each iter already processes 32-64 elements/lane; avoids >128 GRFs and I-cache bloat)
     for (uint i = 0; i < num_iters; ++i) {
         iter(temp, first_row, num_rows, col, b_qs_idx);

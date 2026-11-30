@@ -68,6 +68,8 @@ layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uvec2 iq2xxs_grid[];};
 layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uvec2 iq2xs_grid[];};
 #elif defined(DATA_A_IQ2_S)
 layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uvec2 iq2s_grid[];};
+#elif defined(DATA_A_IQ3_S)
+layout (binding = IQ_LUT_BINDING) readonly buffer IQ_LUT {uint32_t iq3s_grid[];};
 #endif
 #endif
 
