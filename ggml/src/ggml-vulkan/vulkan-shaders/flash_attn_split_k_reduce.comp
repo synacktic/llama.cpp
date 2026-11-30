@@ -20,7 +20,7 @@ layout (push_constant) uniform parameter {
 } p;
 
 shared float tmpsh[BLOCK_SIZE];
-shared float wsh[BLOCK_SIZE];
+shared float wsh[128];
 
 void main() {
     // Each workgroup handles a row
@@ -63,8 +63,8 @@ void main() {
         float l = data_a[l_offset + (k + tid) * lm_stride];
         float m = data_a[m_offset + (k + tid) * lm_stride];
         float w = exp(m - m_max);
-        if (k == 0) {
-            wsh[tid] = w;
+        if (k + tid < 128) {
+            wsh[k + tid] = w;
         }
         L += w * l;
     }
@@ -106,7 +106,7 @@ void main() {
         float O = 0.0;
         const uint o_stride = D * p.ne1;
         uint o_offset = o_stride * (p.k_num * (i2 + p.ne2 * i3)) + D * n + d;
-        if (k_num <= BLOCK_SIZE) {
+        if (k_num <= 128) {
             for (uint k = 0; k < k_num; ++k) {
                 O = fma(wsh[k], data_a[o_offset], O);
                 o_offset += o_stride;

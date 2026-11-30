@@ -144,7 +144,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], inout FLOAT_TYPE t
                     val = FLOAT_TYPE(0);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(val);
+                data_d[j*p.stride_d + d_offset + first_row + n] = D_TYPE(val);
             }
         }
     }
@@ -186,7 +186,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp_up[NUM_C
                     val = FLOAT_TYPE(0);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(val);
+                data_d[j*p.stride_d + d_offset + first_row + n] = D_TYPE(val);
             }
         }
     }
@@ -218,7 +218,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], FLOAT_TYPE temp_up[NUM_C
                     val = FLOAT_TYPE(0);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(val);
+                data_d[j*p.stride_d + d_offset + first_row + n] = D_TYPE(val);
             }
         }
     }
@@ -255,7 +255,7 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                 val = FLOAT_TYPE(0);
             }
 #endif
-            data_d[j*p.batch_stride_d + d_offset + first_row] = D_TYPE(val);
+            data_d[j*p.stride_d + d_offset + first_row] = D_TYPE(val);
         }
     }
 }
@@ -292,7 +292,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 val = FLOAT_TYPE(0);
             }
 #endif
-            data_d[j*p.batch_stride_d + d_offset + first_row] = D_TYPE(val);
+            data_d[j*p.stride_d + d_offset + first_row] = D_TYPE(val);
         }
     }
 #else
@@ -320,7 +320,7 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 val = FLOAT_TYPE(0);
             }
 #endif
-            data_d[j*p.batch_stride_d + d_offset + first_row] = D_TYPE(val);
+            data_d[j*p.stride_d + d_offset + first_row] = D_TYPE(val);
         }
     }
 #endif
@@ -353,13 +353,13 @@ void reduce_result(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t 
                 }
 #else
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.stride_d + d_offset + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[j*p.stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
             }
         }
     }
@@ -409,13 +409,13 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 }
 #else
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+                    temp[j][n] += FLOAT_TYPE(data_fuse0[j*p.stride_d + d_offset + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                    temp[j][n] += FLOAT_TYPE(data_fuse1[j*p.stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
+                data_d[j*p.stride_d + d_offset + first_row + n] = D_TYPE(temp[j][n]);
             }
         }
     }
@@ -455,13 +455,13 @@ void reduce_result(FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const in uint32_t d_offs
                 }
 #else
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS0) != 0) {
-                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[j*p.batch_stride_d + d_offset + first_row + n]);
+                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse0[j*p.stride_d + d_offset + first_row + n]);
                 }
                 if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_BIAS1) != 0) {
-                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.batch_stride_d + d_offset + first_row + n]);
+                    tmpsh[j][n][0] += FLOAT_TYPE(data_fuse1[j*p.stride_d + d_offset + first_row + n]);
                 }
 #endif
-                data_d[j*p.batch_stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
+                data_d[j*p.stride_d + d_offset + first_row + n] = D_TYPE(tmpsh[j][n][0]);
             }
         }
     }

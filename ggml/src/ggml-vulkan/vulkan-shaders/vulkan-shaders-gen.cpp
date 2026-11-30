@@ -1001,6 +1001,8 @@ void process_shaders() {
     string_to_spv("fa_decode_ph2_vq8", "flash_attn_decode_phase_2.comp", {{"V_Q8_0", "1"}}, true, true, false, false);
     string_to_spv("fa_prefill", "flash_attn_prefill.comp", {}, true, true, false, false);
     string_to_spv("fa_prefill_sd", "flash_attn_prefill_xe_sd.comp", {}, true, true, false, false);
+    string_to_spv("fa_decode_mla_xe", "flash_attn_decode_mla_xe.comp", {}, true, true, false, false);
+    string_to_spv("fa_decode_mla_xe_q8", "flash_attn_decode_mla_xe.comp", {{"KV_Q8_0", "1"}}, true, true, false, false);
 #endif
 
     string_to_spv("fa_sparse_compact", "flash_attn_sparse_compact.comp", {});

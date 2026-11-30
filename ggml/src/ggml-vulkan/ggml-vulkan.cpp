@@ -3950,6 +3950,19 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
                 ggml_vk_create_pipeline(device, pipelines, "xe_fa_prefill", fa_prefill_cm1_len, fa_prefill_cm1_data, "main", 8, sizeof(vk_xe_fa_push_constants), { xe_fa_params.prefill_params.gqa_fold, xe_fa_params.prefill_params.wg_row / xe_fa_params.prefill_params.gqa_fold, 1 }, sc, 1, false, true, xe_fa_params.subgroup_size[0]);
             }
         }
+
+        for (auto & it : device->pipeline_xe_fa_decode_mla) {
+            const vk_xe_fa_mla_pipeline_state & st = it.first;
+            const std::string name = std::string(st.is_q8 ? "xe_fa_decode_mla_q8_hsk" : "xe_fa_decode_mla_hsk") +
+                                     std::to_string(st.HSK) + "_g" + std::to_string(st.G) +
+                                     "_t" + std::to_string(st.T) + "_qs" + std::to_string(st.qk_split) +
+                                     "_sp" + std::to_string(st.step_p) + "_vk" + std::to_string(st.v_is_k);
+            const std::vector<uint32_t> sc = { 256u, st.HSK, st.HSV, st.G, st.T, st.qk_split, st.v_is_k, st.shmem_bytes, st.step_p };
+            const void * spv = st.is_q8 ? (const void *) fa_decode_mla_xe_q8_cm1_data : (const void *) fa_decode_mla_xe_cm1_data;
+            const size_t spv_len = st.is_q8 ? fa_decode_mla_xe_q8_cm1_len : fa_decode_mla_xe_cm1_len;
+            ggml_vk_create_pipeline(device, it.second, name.c_str(), spv_len, spv, "main", 6,
+                                    sizeof(vk_xe_fa_mla_push_constants), { 1, 1, 1 }, sc, 1, false, true, 16);
+        }
     }
 #endif
 
@@ -8205,10 +8218,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const uint64_t r2 = ne12 / ne02;
     const uint64_t r3 = ne13 / ne03;
 
-    // batch_n indicates that we need to compute a few vector results, and this assumes
-    // ne12 and ne13 are 1. It overloads the batch_strides to hold the row strides.
-    GGML_ASSERT(ne11 == 1 || ne12 * ne13 == 1);
-    bool batch_n = ne11 > 1;
+    // When ne11 > 1, shaders advance across columns via p.stride_b/p.stride_d and across batches via p.batch_stride_*.
+    GGML_ASSERT(ne11 == 1 || !swap_inputs);
 
     const bool x_non_contig = !ggml_vk_dim01_contiguous(src0);
 
@@ -8355,10 +8366,10 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    // For batch_n, the A matrix is the same for each batch, and B/D use the row stride as the batch stride
-    uint32_t stride_batch_x = batch_n ? 0 : (qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0));
-    uint32_t stride_batch_y = batch_n ? ne10 : ((qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1));
-    uint32_t stride_batch_d = batch_n ? ne20 : (ne20*ne21);
+    // Columns advance by p.stride_b (ne10) / p.stride_d (ne01); batches advance by p.batch_stride_*.
+    uint32_t stride_batch_x = qx_needs_dequant ? ne00*ne01 : ggml_vk_batch_stride(src0);
+    uint32_t stride_batch_y = (qy_needs_dequant || quantize_y) ? ne10*ne11 : ggml_vk_batch_stride(src1);
+    uint32_t stride_batch_d = ne20*ne21;
 
     if (!ggml_vk_dim01_contiguous(src0) && !qx_needs_dequant) {
         stride_batch_x = src0->nb[0] / ggml_type_size(src0->type);
@@ -9417,9 +9428,15 @@ void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const st
                ggml_is_contiguous(src0) && ggml_is_contiguous(src1) && ggml_is_contiguous(dst) &&
                get_misalign_bytes(ctx, src0) == 0 && get_misalign_bytes(ctx, src1) == 0 && get_misalign_bytes(ctx, dst) == 0) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx, true);
-    // mul_mat_vec supports batching ne12*ne13 when ne11==1, or treating ne11 as the batch size (up to four)
-    // when ne12 and ne13 are one.
-    } else if ((dst->ne[1] == 1 || (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1)) &&
+    // mul_mat_vec supports multi-column (ne11 <= max_cols) when unbatched, and ne11 <= 4 together with batched ne12*ne13
+    // via p.stride_{b,d} + p.batch_stride_* (speeds up MLA wk_b/wv_b small verify batches without regressing n=8 coopmat).
+    } else if ((dst->ne[1] == 1 ||
+                (dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) && src1->ne[2] * src1->ne[3] == 1) ||
+                (dst->ne[1] <= std::min<int64_t>(4, ggml_vk_mul_mat_vec_max_cols(ctx->device)) &&
+                 ctx->num_additional_fused_ops == 0 && []() {
+                     static const bool en = getenv("GGML_VK_MMV_BATCH_N") == nullptr || atoi(getenv("GGML_VK_MMV_BATCH_N")) != 0;
+                     return en;
+                 }())) &&
                (src0->type == GGML_TYPE_F32 || src0->type == GGML_TYPE_F16 || src0->type == GGML_TYPE_BF16 || ggml_is_quantized(src0->type))) {
         ggml_vk_mul_mat_vec_q_f16(ctx, subctx, cgraph, node_idx);
     } else {
@@ -10380,10 +10397,25 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                        (uint32_t) neq1 <= 8u && G >= 4u && G <= 16u && D <= 256u &&
                                        k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
                                        (RG >= fadq_xe_min_rg || n_t_tiles > 1u);
+        static const int fadq_mla_mode = getenv("GGML_VK_XE_FA_MLA") ? atoi(getenv("GGML_VK_XE_FA_MLA")) : 1;
+        static const int fadq_mla_256 = getenv("GGML_VK_XE_FA_MLA_256") ? atoi(getenv("GGML_VK_XE_FA_MLA_256")) : 1;
+        static const uint32_t fadq_mla_max_n = getenv("GGML_VK_XE_FA_MLA_MAX_N") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_XE_FA_MLA_MAX_N"))) : 32u;
+        static const bool fadq_disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+        const int32_t fadq_n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+        const bool fadq_prefer_sparse = !fadq_disable_sparse && fadq_n_kv_max > 0 && mask && (uint32_t) nem0 == KV &&
+                                        (int64_t) KV >= std::max<int64_t>(4096, 2 * (int64_t) fadq_n_kv_max);
+        const bool fadq_xe_mla_q8_better = fadq_mla_mode > 0 && !fadq_no_xe_fa && !fadq_no_xe_q8 &&
+                                           ctx->device->xe_fa_support &&
+                                           ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                                           ctx->device->architecture == INTEL_XE2 &&
+                                           ctx->device->properties.deviceID != 0xFD80 && ctx->device->properties.deviceID != 0xFD81 &&
+                                           !has_indexed_bias && (uint32_t) neq1 <= fadq_mla_max_n && G >= 1u && G <= 64u &&
+                                           (D == 512u || (fadq_mla_256 > 0 && D == 256u && G >= 4u)) &&
+                                           k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0;
         const bool fadq_f16_ok = !any_quant && (fadq_mode == 2 || (fadq_mode == 1 && ((RG == 1 && n_t_tiles == 1) || (has_indexed_bias && G < 4u && neq1 <= 8))));
-        const bool fadq_quant_ok = any_quant && !(fadq_mode == 1 && fadq_xe_q8_better);
+        const bool fadq_quant_ok = any_quant && !(fadq_mode == 1 && (fadq_xe_q8_better || fadq_xe_mla_q8_better));
         const uint64_t fadq_shmem = PS > 1 ? (uint64_t) nsg * RS * (D + 2) * sizeof(float) : 16ull;
-        const bool fadq = fadq_mode > 0 && (fadq_quant_ok || fadq_f16_ok) && kv_pair_ok && ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+        const bool fadq = fadq_mode > 0 && !fadq_prefer_sparse && (fadq_quant_ok || fadq_f16_ok) && kv_pair_ok && ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
                           HSK == HSV && HSK % 128 == 0 && G >= 1 && (uint64_t) G * nek2 == (uint64_t) neq2 && nek2 == nev2 &&
                           (uint32_t) neq1 <= fadq_max_n && RG <= fadq_max_rg && nsg * 16 <= ctx->device->properties.limits.maxComputeWorkGroupInvocations &&
                           fadq_shmem <= ctx->device->properties.limits.maxComputeSharedMemorySize &&
@@ -10465,6 +10497,187 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             return;
         }
     }
+
+#if defined(VK_KHR_cooperative_matrix) && defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    // top3-hillclimb: single-pass split-K coopmat decode for wide-head f16/q8_0 MLA (576/512), 512/512, and 256/256 (G>=4) on Intel Xe2/Xe3.
+    // GGML_VK_XE_FA_MLA=0 disables; =1 enables (default); =2 forces even for short KV >= 1.
+    // GGML_VK_XE_FA_MLA_WGS sets target workgroups (default 24); GGML_VK_XE_FA_MLA_QKSPLIT overrides QK_SPLIT.
+    {
+        static const int mla_mode = getenv("GGML_VK_XE_FA_MLA") ? atoi(getenv("GGML_VK_XE_FA_MLA")) : 1;
+        static const bool mla_no_xe = getenv("GGML_VK_NO_XE_FA") != nullptr && atoi(getenv("GGML_VK_NO_XE_FA")) != 0;
+        static const uint32_t mla_min_kv = getenv("GGML_VK_XE_FA_MLA_MIN_KV") ? (uint32_t) atoi(getenv("GGML_VK_XE_FA_MLA_MIN_KV")) : 256u;
+        static const uint32_t mla_max_n = getenv("GGML_VK_XE_FA_MLA_MAX_N") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_XE_FA_MLA_MAX_N"))) : 32u;
+        static const uint32_t mla_target_wgs = getenv("GGML_VK_XE_FA_MLA_WGS") ? (uint32_t) std::max(1, atoi(getenv("GGML_VK_XE_FA_MLA_WGS"))) : 24u;
+        static const uint32_t mla_min_split_env = getenv("GGML_VK_XE_FA_MLA_MIN_SPLIT") ? (uint32_t) std::max(32, atoi(getenv("GGML_VK_XE_FA_MLA_MIN_SPLIT"))) : 64u;
+        static const uint32_t mla_qksplit_env = getenv("GGML_VK_XE_FA_MLA_QKSPLIT") ? (uint32_t) atoi(getenv("GGML_VK_XE_FA_MLA_QKSPLIT")) : 0u;
+        static const bool mla_disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
+
+        float mla_scale = 1.0f, mla_max_bias = 0.0f, mla_softcap = 0.0f;
+        memcpy(&mla_scale,    (const float *) dst->op_params + 0, sizeof(float));
+        memcpy(&mla_max_bias, (const float *) dst->op_params + 1, sizeof(float));
+        memcpy(&mla_softcap,  (const float *) dst->op_params + 2, sizeof(float));
+        const int32_t mla_n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+        const bool mla_prefer_sparse = !mla_disable_sparse && mla_n_kv_max > 0 && mask && (uint32_t) nem0 == KV &&
+                                       (int64_t) KV >= std::max<int64_t>(4096, 2 * (int64_t) mla_n_kv_max);
+
+        auto mla_aligned_16 = [&](const ggml_tensor * t) {
+            return (t->nb[1] % 16) == 0 && (t->nb[2] % 16) == 0 && (t->nb[3] % 16) == 0 &&
+                   ggml_vk_tensor_buffer_offset(ctx, t) % 16 == 0;
+        };
+        auto mla_aligned_q8 = [&](const ggml_tensor * t) {
+            return (t->nb[1] % 4) == 0 && (t->nb[2] % 4) == 0 && (t->nb[3] % 4) == 0 &&
+                   ggml_vk_tensor_buffer_offset(ctx, t) % 8 == 0;
+        };
+
+        static const bool mla_no_q8 = getenv("GGML_VK_NO_XE_FA_Q8") != nullptr;
+        static const int mla_256 = getenv("GGML_VK_XE_FA_MLA_256") ? atoi(getenv("GGML_VK_XE_FA_MLA_256")) : 2;
+        const uint32_t mla_G = nek2 > 0 ? (uint32_t)(neq2 / nek2) : 0u;
+        const bool mla_dim_512 = (HSK == 576u || HSK == 512u) && HSV == 512u;
+        const bool mla_dim_256 = mla_256 > 0 && HSK == 256u && HSV == 256u && mla_G >= 4u;
+        const bool mla_kv_f16 = (mla_dim_512 || (mla_256 >= 2 && mla_dim_256)) &&
+                                k->type == GGML_TYPE_F16 && v->type == GGML_TYPE_F16 && mla_aligned_16(k) && mla_aligned_16(v);
+        const bool mla_kv_q8  = !mla_no_q8 && (mla_dim_512 || mla_dim_256) &&
+                                k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 &&
+                                mla_aligned_q8(k) && mla_aligned_q8(v) && (HSK % 64u) == 0u;
+        const bool mla_xe_ok = mla_mode > 0 && !mla_no_xe &&
+                               ctx->device->xe_fa_support &&
+                               ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                               ctx->device->architecture == INTEL_XE2 &&
+                               ctx->device->properties.deviceID != 0xFD80 &&
+                               ctx->device->properties.deviceID != 0xFD81;
+        const uint32_t mla_req_kv = (mla_mode >= 2) ? 1u : ((uint32_t) neq1 > 8u ? (mla_kv_q8 ? 512u : 1024u) : mla_min_kv);
+        const bool mla_shape_ok = (mla_kv_f16 || mla_kv_q8) &&
+                                  q->type == GGML_TYPE_F32 &&
+                                  mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] >= KV &&
+                                  !has_indexed_bias && !mla_prefer_sparse &&
+                                  mla_max_bias == 0.0f && mla_softcap == 0.0f &&
+                                  (uint32_t) neq1 >= 1u && (uint32_t) neq1 <= mla_max_n &&
+                                  mla_G >= 1u && mla_G <= 64u && (uint64_t) mla_G * nek2 == (uint64_t) neq2 &&
+                                  nek2 == nev2 && nek3 == nev3 && neq3 % nek3 == 0 &&
+                                  KV >= mla_req_kv &&
+                                  get_misalign_bytes(ctx, q) == 0 && (nbq1 | nbq2 | nbq3) % 4 == 0 &&
+                                  get_misalign_bytes(ctx, mask) == 0 && (mask->nb[1] | mask->nb[2] | mask->nb[3]) % 2 == 0 &&
+                                  (dst->nb[3] % 4) == 0 &&
+                                  (!sinks || (sinks->type == GGML_TYPE_F32 && get_misalign_bytes(ctx, sinks) == 0));
+        if (mla_xe_ok && mla_shape_ok) {
+            vk_subbuffer k_buf = ggml_vk_tensor_subbuffer(ctx, k);
+            vk_subbuffer v_buf = ggml_vk_tensor_subbuffer(ctx, v);
+            const uint32_t v_is_k = (v_buf.buffer == k_buf.buffer && v_buf.offset == k_buf.offset &&
+                                     nbk1 == nbv1 && nbk2 == nbv2 && nbk3 == nbv3) ? 1u : 0u;
+            static const uint32_t mla_max_r = getenv("GGML_VK_XE_FA_MLA_MAX_R") ? (uint32_t) std::min(64, std::max(16, atoi(getenv("GGML_VK_XE_FA_MLA_MAX_R")))) : 64u;
+            const uint32_t t_tile = std::min<uint32_t>((uint32_t) neq1, std::max<uint32_t>(1u, mla_max_r / mla_G));
+            const uint32_t n_t_tiles = CEIL_DIV((uint32_t) neq1, t_tile);
+            const uint32_t R = mla_G * t_tile;
+            const uint32_t n_rtiles = CEIL_DIV(R, 16u); // 1..4
+            const uint32_t Wr = n_rtiles * 16u;
+            const uint32_t step_p = (HSV == 256u && n_rtiles <= 2u) ? 32u : 16u;
+
+            uint32_t qk_split = (n_rtiles > 2u) ? 4u : ((HSK == 576u) ? 6u : (HSK == 512u ? 8u : 4u));
+            if (mla_qksplit_env > 0u && ((HSK / 16u) % mla_qksplit_env) == 0u && n_rtiles * mla_qksplit_env <= 16u) {
+                qk_split = mla_qksplit_env;
+            }
+            const uint32_t k_bytes = step_p * HSK * 2u;
+            const uint32_t v_bytes = step_p * HSV * 2u;
+            const uint32_t p_part_bytes = (qk_split - 1u) * Wr * step_p * 4u;
+            const uint32_t reg_b_bytes = Wr * step_p * 2u + Wr * 4u;
+            const bool reuse_k_tail = (v_is_k != 0u) && (HSK > HSV) && ((k_bytes - v_bytes) >= reg_b_bytes);
+            const uint32_t shmem_bytes = reuse_k_tail ? (k_bytes + p_part_bytes) : (k_bytes + p_part_bytes + reg_b_bytes);
+
+            if (shmem_bytes <= ctx->device->properties.limits.maxComputeSharedMemorySize &&
+                (uint64_t) nek2 * n_t_tiles <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
+                const uint32_t base_wgs = (uint32_t) nek2 * n_t_tiles * (uint32_t) neq3;
+                const uint32_t target_splits = std::max<uint32_t>(1u, CEIL_DIV(mla_target_wgs, std::max<uint32_t>(1u, base_wgs)));
+                const uint32_t min_split_kv = std::max<uint32_t>(mla_min_split_env, step_p * 2u);
+                uint32_t split_kv = std::max<uint32_t>(min_split_kv, CEIL_DIV(KV, target_splits));
+                split_kv = CEIL_DIV(split_kv, step_p) * step_p;
+                uint32_t k_num = CEIL_DIV(KV, split_kv);
+                const uint64_t split_k_size = (k_num > 1u)
+                    ? ((uint64_t) HSV * ne1 * sizeof(float) + (uint64_t) ne1 * sizeof(float) * 2u) * (uint64_t) k_num * ne2 * ne3
+                    : 0ull;
+                if (k_num > 1u && (split_k_size > ctx->device->properties.limits.maxStorageBufferRange ||
+                                   k_num > ctx->device->properties.limits.maxComputeWorkGroupCount[1] ||
+                                   dst->nb[3] != (size_t) ne2 * ne1 * HSV * sizeof(float))) {
+                    k_num = 1u;
+                    split_kv = CEIL_DIV(KV, step_p) * step_p;
+                }
+
+                const uint32_t is_q8 = mla_kv_q8 ? 1u : 0u;
+                const vk_xe_fa_mla_pipeline_state st = { HSK, HSV, mla_G, t_tile, qk_split, v_is_k, shmem_bytes, step_p, is_q8 };
+                vk_pipeline pipeline;
+                {
+                    std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
+                    auto & pipelines = ctx->device->pipeline_xe_fa_decode_mla;
+                    auto it = pipelines.find(st);
+                    if (it != pipelines.end()) {
+                        pipeline = it->second;
+                    } else {
+                        pipelines[st] = pipeline = std::make_shared<vk_pipeline_struct>();
+                    }
+                }
+                ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+                if (k_num > 1u) {
+                    ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
+                    if (ctx->prealloc_size_split_k < split_k_size) {
+                        ctx->prealloc_size_split_k = split_k_size;
+                        ggml_vk_preallocate_buffers(ctx, subctx);
+                    }
+                    if (ctx->prealloc_split_k_need_sync) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                    }
+                }
+
+                static const bool fa_trace_mla = getenv("GGML_VK_FA_TRACE") != nullptr;
+                if (fa_trace_mla) {
+                    static std::set<std::string> seen;
+                    const std::string key = std::to_string(neq1) + "x" + std::to_string(KV) + (is_q8 ? " q8_0 xe_fa_mla hsk=" : " f16 xe_fa_mla hsk=") +
+                                            std::to_string(HSK) + " g=" + std::to_string(mla_G) + " ttile=" + std::to_string(t_tile) +
+                                            " qks=" + std::to_string(qk_split) + " vk=" + std::to_string(v_is_k) +
+                                            " splits=" + std::to_string(k_num) + " shmem=" + std::to_string(shmem_bytes);
+                    if (seen.insert(key).second) {
+                        fprintf(stderr, "ggml_vk_flash_attn: %s\n", key.c_str());
+                    }
+                }
+
+                const uint32_t kv_stride_div = is_q8 ? 1u : 16u;
+                const vk_xe_fa_mla_push_constants pc = {
+                    KV, (uint32_t) neq1, (uint32_t) neq2, (uint32_t) neq3,
+                    (uint32_t) nek2,
+                    nem1, nem2, nem3,
+                    (uint32_t)(nbq1 / 4), (uint32_t)(nbq2 / 4), (uint32_t)(nbq3 / 4),
+                    (uint32_t)(nbk1 / kv_stride_div), (uint32_t)(nbk2 / kv_stride_div), (uint32_t)(nbk3 / kv_stride_div),
+                    (uint32_t)(nbv1 / kv_stride_div), (uint32_t)(nbv2 / kv_stride_div), (uint32_t)(nbv3 / kv_stride_div),
+                    (uint32_t)(mask->nb[1] / 2), (uint32_t)(mask->nb[2] / 2), (uint32_t)(mask->nb[3] / 2),
+                    (uint32_t)(dst->nb[3] / 4),
+                    (uint32_t)(neq3 / nek3),
+                    split_kv, k_num, sinks_mode, mla_scale,
+                };
+
+                vk_subbuffer q_buf = ggml_vk_tensor_subbuffer(ctx, q);
+                vk_subbuffer mask_buf = ggml_vk_tensor_subbuffer(ctx, mask);
+                vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
+                vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+
+                if (k_num > 1u) {
+                    vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf },
+                        pc, { (uint32_t) nek2 * n_t_tiles, k_num, (uint32_t) neq3 });
+                    ggml_vk_sync_buffers(ctx, subctx);
+                    const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t) ne1, (uint32_t) ne2, (uint32_t) ne3, k_num, sinks_mode };
+                    ggml_vk_dispatch_pipeline(ctx, subctx, ctx->device->pipeline_flash_attn_split_k_reduce,
+                        { split_k_buf, sinks_buf, dst_buf },
+                        pc2, { (uint32_t) ne1, HSV, (uint32_t)(ne2 * ne3) });
+                    ctx->prealloc_split_k_need_sync = true;
+                } else {
+                    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf },
+                        pc, { (uint32_t) nek2 * n_t_tiles, 1u, (uint32_t) neq3 });
+                }
+                return;
+            }
+        }
+    }
+#endif
 
     uint32_t gqa_ratio = 1;
     uint32_t qk_ratio = neq2 / nek2;

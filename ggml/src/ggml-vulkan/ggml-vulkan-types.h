@@ -488,6 +488,16 @@ struct vk_fadq_pipeline_state {
     }
 };
 
+// top3-hillclimb: single-pass split-K coopmat decode for wide-head f16/q8_0 MLA/512/256 (flash_attn_decode_mla_xe.comp)
+struct vk_xe_fa_mla_pipeline_state {
+    uint32_t HSK, HSV, G, T, qk_split, v_is_k, shmem_bytes, step_p, is_q8;
+
+    bool operator<(const vk_xe_fa_mla_pipeline_state &b) const {
+        return std::tie(HSK, HSV, G, T, qk_split, v_is_k, shmem_bytes, step_p, is_q8) <
+               std::tie(b.HSK, b.HSV, b.G, b.T, b.qk_split, b.v_is_k, b.shmem_bytes, b.step_p, b.is_q8);
+    }
+};
+
 struct vk_conv2d_pipeline_state {
     vk_conv2d_pipeline_state(uint32_t s0, uint32_t s1, uint32_t p0, uint32_t p1, uint32_t d0, uint32_t d1, uint32_t KW, uint32_t KH, uint32_t aligned)
         : s0(s0), s1(s1), p0(p0), p1(p1), d0(d0), d1(d1), KW(KW), KH(KH), aligned(aligned) {}
@@ -1120,6 +1130,7 @@ struct vk_device_struct {
     vk_pipeline pipeline_flash_attn_split_k_reduce;
     std::map<vk_xe_fa_pipeline_state, std::pair<vk_pipeline, vk_pipeline>> pipeline_xe_fa_decode_dual_phases;
     std::map<vk_fadq_pipeline_state, vk_pipeline> pipeline_fa_dec_kq;
+    std::map<vk_xe_fa_mla_pipeline_state, vk_pipeline> pipeline_xe_fa_decode_mla;
     std::map<vk_xe_fa_pipeline_state, vk_pipeline> pipeline_xe_fa_prefill;
     vk_pipeline pipeline_count_experts;
 
