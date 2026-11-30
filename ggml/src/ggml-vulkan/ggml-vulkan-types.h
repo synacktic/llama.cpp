@@ -1060,6 +1060,7 @@ struct vk_device_struct {
     uint32_t    depth_mix_block = 0;
     uint32_t    depth_mix_batch_block = 0;
     vk_pipeline pipeline_conv_step_f32;
+    vk_pipeline pipeline_dflash2_conv_f32;
     vk_pipeline pipeline_loop_ctrl_down_f16;
     vk_pipeline pipeline_loop_ctrl_gain_mix_f16;
     uint32_t    loop_ctrl_gain_mix_rows_per_wg = 0;

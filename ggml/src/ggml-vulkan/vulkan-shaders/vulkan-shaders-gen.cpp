@@ -1131,6 +1131,7 @@ void process_shaders() {
     string_to_spv("depth_mix_f32", "depth_mix.comp", {});
     string_to_spv("depth_mix_norm_mul_f32", "depth_mix.comp", {{"DEPTH_MIX_NORM_MUL", "1"}});
     string_to_spv("conv_step_f32", "conv_step.comp", {});
+    string_to_spv("dflash2_conv_f32", "dflash2_conv.comp", {});
     string_to_spv("loop_ctrl_down_f16", "loop_ctrl_down.comp", {});
     string_to_spv("loop_ctrl_gain_mix_f16", "loop_ctrl_gain_mix.comp", {});
     for (const auto & mt : {std::string("f16"), std::string("f32")}) {

@@ -93,7 +93,7 @@ const uint CM1_ELEMS = 8; // (TM * TN) / SubGroupSize for Xe2/Xe3 8x16 f32 coopm
 const uint sg_count = WorkGroupSize / SubGroupSize;
 const uint qk_sg = Wr / TN;
 const uint o_sg_cols = sg_count / qk_sg;
-const uint qk_split = 2u;
+const uint qk_split = (HSK == 576u && o_sg_cols > 6u) ? 6u : ((HSK == 512u && o_sg_cols > 4u) ? 4u : 2u);
 const bool overlap_v = o_sg_cols > qk_split;
 const uint d_per_sg = HSK / qk_split;
 const uint matq_local = d_per_sg / TK;
@@ -104,10 +104,10 @@ const uint folded_row_wg = Wr / gqa_fold;
 const bool mask_in_shmem = (folded_row_wg * step_p) <= 1024u;
 
 // SLM layout (all region bases are 16-byte aligned = multiples of 8 fp16 / 4 f32):
-// Region A [0 .. size_A): Q prologue staging, K tile, and 1-copy P partial from sg_o_c == 1
+// Region A [0 .. size_A): Q prologue staging, K tile, and (qk_split - 1) P partials from sg_o_c in [1, qk_split)
 const uint qsh_pro_bytes = qk_split * qk_sg * TN * TK * 2u;
 const uint ksh_bytes = step_p * HSK * 2u;
-const uint psh_red_bytes = Wr * step_p * 4u;
+const uint psh_red_bytes = (qk_split - 1u) * Wr * step_p * 4u;
 const uint kp_max_bytes = (ksh_bytes > psh_red_bytes) ? ksh_bytes : psh_red_bytes;
 const uint size_A_bytes = (qsh_pro_bytes > kp_max_bytes) ? qsh_pro_bytes : kp_max_bytes;
 
@@ -421,9 +421,9 @@ void main() {
 
         barrier();
 
-        // Stage 3: Only sg_o_c == 1 stores its P partial -> Region A via vec4 (sg_o_c == 0 keeps Pf in registers!).
-        if (sg_o_c == 1u) {
-            const uint psh_row4 = ((sg_o_r * TN + lane) * step_p) / 4u;
+        // Stage 3: sg_o_c in [1, qk_split) store their P partials -> Region A via vec4 (sg_o_c == 0 keeps Pf in registers!).
+        if (sg_o_c >= 1u && sg_o_c < qk_split) {
+            const uint psh_row4 = (((sg_o_c - 1u) * Wr + sg_o_r * TN + lane) * step_p) / 4u;
             [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
                 F32V4Poolsh.F32V4sh[psh_row4 + idx] = vec4(Pf[4u * idx + 0u], Pf[4u * idx + 1u],
                                                            Pf[4u * idx + 2u], Pf[4u * idx + 3u]);
@@ -435,15 +435,17 @@ void main() {
 
         barrier();
 
-        // Stage 4: sg < qk_sg (sg_o_c == 0) adds in-register Pf + sg_o_c==1 partial via vec4, applies mask/bias/softmax.
+        // Stage 4: sg < qk_sg (sg_o_c == 0) adds in-register Pf + sg_o_c in [1, qk_split) partials via vec4, applies mask/bias/softmax.
         if (sg < qk_sg) {
-            const uint psh_row4 = (r_self * step_p) / 4u;
-            [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
-                const vec4 p1 = F32V4Poolsh.F32V4sh[psh_row4 + idx];
-                Pf[4u * idx + 0u] += p1.x;
-                Pf[4u * idx + 1u] += p1.y;
-                Pf[4u * idx + 2u] += p1.z;
-                Pf[4u * idx + 3u] += p1.w;
+            [[unroll]] for (uint s = 1u; s < qk_split; ++s) {
+                const uint psh_row4 = (((s - 1u) * Wr + r_self) * step_p) / 4u;
+                [[unroll]] for (uint idx = 0; idx < step_p / 4u; ++idx) {
+                    const vec4 p1 = F32V4Poolsh.F32V4sh[psh_row4 + idx];
+                    Pf[4u * idx + 0u] += p1.x;
+                    Pf[4u * idx + 1u] += p1.y;
+                    Pf[4u * idx + 2u] += p1.z;
+                    Pf[4u * idx + 3u] += p1.w;
+                }
             }
 
             bool all_masked = false;

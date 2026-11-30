@@ -1580,13 +1580,18 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
     GGML_ASSERT(hsv % tm == 0);
 
     if (use_prefill && pipeline_state.split_d) {
-        // Intel Xe2/Xe3 SIMD16 2-way Split-D Q*K + overlapped RowMajor V in SLM (HSK == HSV == 256)
-        const uint32_t p_per_iter = 32u;
-        const uint32_t o_sg_cols = 4u;
-        const uint32_t qk_sg = 8u;
+        // Intel Xe2/Xe3 SIMD16 Split-D Q*K + overlapped RowMajor V in SLM:
+        //   HSK==HSV==256: 2-way split, p=32, o_sg_cols=4, qk_sg=8 (Wr=128, Bc=64)
+        //   HSK==512,HSV==512: 4-way split, p=16, o_sg_cols=8, qk_sg=4 (Wr=64, Bc=64)
+        //   HSK==576,HSV==512: 6-way split, p=16, o_sg_cols=8, qk_sg=4 (Wr=64, Bc=64)
+        const bool is_wide_512 = (hsv == 512u && (hsk == 576u || hsk == 512u));
+        const uint32_t p_per_iter = is_wide_512 ? 16u : 32u;
+        const uint32_t o_sg_cols = is_wide_512 ? 8u : 4u;
+        const uint32_t qk_sg = is_wide_512 ? 4u : 8u;
+        const uint32_t qk_split = (hsk == 576u && is_wide_512) ? 6u : (is_wide_512 ? 4u : 2u);
         const uint32_t sg_count = qk_sg * o_sg_cols;
         const uint32_t wg_sz = sg_count * sg_sz;
-        const uint32_t wg_row = qk_sg * tn; // 128
+        const uint32_t wg_row = qk_sg * tn;
         const uint32_t sg_col = hsv / o_sg_cols; // Bc = 64
         uint32_t gqa_fold = 1u;
         if (!pipeline_state.multi_head_mask && qk_ratio == pv_ratio) {
@@ -1597,7 +1602,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         }
         const uint32_t mask_row = wg_row / gqa_fold;
         const bool mask_in_shmem = (mask_row * p_per_iter) <= 1024u;
-        const size_t size_A = std::max({ (size_t) 2u * qk_sg * tn * tk * 2u, (size_t) p_per_iter * hsk * 2u, (size_t) wg_row * p_per_iter * 4u });
+        const size_t size_A = std::max({ (size_t) qk_split * qk_sg * tn * tk * 2u, (size_t) p_per_iter * hsk * 2u, (size_t) (qk_split - 1u) * wg_row * p_per_iter * 4u });
         const size_t size_B = (size_t) wg_row * p_per_iter * 2u;
         const size_t size_C = (size_t) p_per_iter * hsv * 2u;
         const size_t size_D = (size_t) wg_row * 4u;
@@ -1616,7 +1621,7 @@ static vk_xe_fa_tuning_params get_xe_fa_tuning_params(const vk_device_struct * d
         params.prefill_params.pipeline_flag = pipeline_flag;
         params.prefill_params.wg_row = wg_row;
         params.prefill_params.gqa_fold = gqa_fold;
-        params.prefill_params.q_in_reg = hsk / o_sg_cols;
+        params.prefill_params.q_in_reg = hsk / qk_split;
         params.prefill_params.p_per_iter = p_per_iter;
         params.prefill_params.sg_col = sg_col;
         params.prefill_params.acc_count = 2u;
@@ -4451,6 +4456,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][1], "rel_mask_mf32_of16", rel_mask_mf32_of16_len, rel_mask_mf32_of16_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_rel_mask[0][0], "rel_mask_mf32_of32", rel_mask_mf32_of32_len, rel_mask_mf32_of32_data, "main", 5, sizeof(vk_op_rel_mask_push_constants), {256, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_conv_step_f32, "conv_step_f32", conv_step_f32_len, conv_step_f32_data, "main", 7, sizeof(vk_op_conv_step_push_constants), {256, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_dflash2_conv_f32, "dflash2_conv_f32", dflash2_conv_f32_len, dflash2_conv_f32_data, "main", 4, sizeof(vk_op_dflash2_conv_push_constants), {256, 1, 1}, {}, 1);
     if (device->fp16 && device->subgroup_arithmetic && device->subgroup_basic &&
         device->properties.limits.maxComputeWorkGroupInvocations >= 128u &&
         device->properties.limits.maxComputeWorkGroupSize[0] >= 128u) {
@@ -6814,9 +6820,14 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
             const bool use_q3k_k32 = a_type == GGML_TYPE_Q3_K && (k <= 2048u || num_cols >= 5u) &&
                 ctx->device->pipeline_dequant_mul_mat_vec_q3_k_k32[DMMV_WG_SIZE_SUBGROUP][num_cols-1] != nullptr;
             const uint32_t min_k_large = (a_type == GGML_TYPE_Q3_K && !use_q3k_k32) ? 4096u :
-                                         (a_type == GGML_TYPE_Q3_K || a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q6_K || a_type == GGML_TYPE_Q8_0) ? 2048u : 1024u;
+                                         (a_type == GGML_TYPE_Q3_K || a_type == GGML_TYPE_Q4_K || a_type == GGML_TYPE_Q5_K || a_type == GGML_TYPE_Q6_K || a_type == GGML_TYPE_Q8_0 ||
+                                          a_type == GGML_TYPE_IQ2_XXS || a_type == GGML_TYPE_IQ2_XS || a_type == GGML_TYPE_IQ2_S ||
+                                          a_type == GGML_TYPE_IQ3_S || a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ4_NL) ? 2048u : 1024u;
+            const bool k_large_aligned = (a_type == GGML_TYPE_Q3_K && !use_q3k_k32)
+                ? ((k % 4096u == 0u) || k >= 16384u)
+                : ((k % 2048u == 0u) || k >= 8192u);
             const bool use_large = ctx->device->architecture == vk_device_architecture::INTEL_XE2 &&
-                k >= min_k_large && (m <= 2048 || (a_type == GGML_TYPE_Q3_K && m <= 8192));
+                k >= min_k_large && (m <= 2048u || (m <= 8192u && k_large_aligned));
             dmmv_wg = use_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
             if (use_q3k_k32) {
                 return ctx->device->pipeline_dequant_mul_mat_vec_q3_k_k32[dmmv_wg][num_cols-1];
@@ -6870,7 +6881,8 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec_swiglu(const ggml_backend_
         // Fused SwiGLU computes 2 rows/WG (gate + up), so K_PER_ITER>=32 K-quants prefer barrier-free 1-subgroup WGs below k=4096.
         const uint32_t min_k_large = (a_type == GGML_TYPE_Q8_0) ? 1024u : 4096u;
         const bool use_large = ctx->device->architecture == vk_device_architecture::INTEL_XE2 &&
-            k >= min_k_large && (m <= 2048 || (a_type == GGML_TYPE_Q3_K && m <= 8192));
+            k >= min_k_large && (m <= 2048 || (a_type == GGML_TYPE_Q3_K && m <= 8192) ||
+                                 a_type == GGML_TYPE_IQ4_XS || a_type == GGML_TYPE_IQ4_NL);
         dmmv_wg = use_large ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
     }
     return ctx->device->pipeline_dequant_mul_mat_vec_q8_1_f32_swiglu[dmmv_wg][a_type][num_cols-1];
@@ -9100,6 +9112,36 @@ static void ggml_vk_conv_step(ggml_backend_vk_context * ctx, vk_context& subctx,
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { p_buf, c_buf, w_buf, d_buf, y_buf, r_buf, da_buf }, pc, { C, n_tiles, n_seqs });
 }
 
+static void ggml_vk_dflash2_conv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    vk_pipeline pipeline = ctx->device->pipeline_dflash2_conv_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer h_buf = ggml_vk_tensor_subbuffer(ctx, hidden,  true);
+    const vk_subbuffer y_buf = ggml_vk_tensor_subbuffer(ctx, dynamic, true);
+    const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, base,    true);
+    const vk_subbuffer d_buf = ggml_vk_tensor_subbuffer(ctx, dst,     true);
+
+    const uint32_t C           = (uint32_t) hidden->ne[0];
+    const uint32_t n_tokens    = (uint32_t) hidden->ne[1];
+    const uint32_t n_blocks    = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t kernel_size = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t group_size  = (uint32_t) ggml_get_op_params_i32(dst, 2);
+    const uint32_t side        = (uint32_t) ggml_get_op_params_i32(dst, 3);
+
+    vk_op_dflash2_conv_push_constants pc = {
+        C, n_tokens, n_tokens / n_blocks, kernel_size, group_size, C / group_size, side,
+        0, 0, 0, 0,
+    };
+    init_pushconst_tensor_offsets(ctx, pc, hidden, dynamic, base, nullptr, dst);
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { h_buf, y_buf, b_buf, d_buf }, pc, { C, n_tokens, 1 });
+}
+
 static void ggml_vk_mul_l2_norm(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
     const ggml_tensor * mul0 = cgraph->nodes[node_idx];
     const ggml_tensor * l2   = cgraph->nodes[node_idx + 1];
@@ -10651,7 +10693,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 uint32_t batch_stride_q = uint32_t(nbq3 / ggml_type_size(q->type));
                 static const int sd_env = getenv("GGML_VK_XE_FA_SD") ? atoi(getenv("GGML_VK_XE_FA_SD")) : 1;
                 const bool can_sd = sd_env > 0 && vk_dev->vendor_id == VK_VENDOR_ID_INTEL && vk_dev->architecture == INTEL_XE2 &&
-                                    neq0 == 256 && nev0 == 256;
+                                    ((neq0 == 256 && nev0 == 256) || ((neq0 == 576 || neq0 == 512) && nev0 == 512));
                 vk_xe_fa_pipeline_state prefill_state = { (uint32_t)neq0, (uint32_t)nev0, qk_ratio, pv_ratio, 0, false, false, false, false, false, false, has_indexed_bias, can_sd };
                 prefill_state.unaligned_q = head_stride_q % 8 != 0 || q_stride % 8 != 0 || batch_stride_q % 8 != 0;
                 prefill_state.partial_row_mask = neq1 > nem1;
@@ -15829,6 +15871,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         break;
     case GGML_OP_REL_MASK:
         ggml_vk_rel_mask(ctx, compute_ctx, node);
+
+        break;
+    case GGML_OP_DFLASH2_CONV:
+        ggml_vk_dflash2_conv(ctx, compute_ctx, node);
 
         break;
     case GGML_OP_MEAN:
@@ -21209,6 +21255,11 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
         case GGML_OP_CONV_STEP:
             // conv_step.comp: at most 8 taps, f32
             return op->src[2]->ne[0] <= 8 && op->type == GGML_TYPE_F32;
+        case GGML_OP_DFLASH2_CONV:
+            return op->type == GGML_TYPE_F32 &&
+                   op->src[0]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[0]) &&
+                   op->src[1]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[1]) &&
+                   op->src[2]->type == GGML_TYPE_F32 && ggml_is_contiguous(op->src[2]);
         case GGML_OP_DEPTH_MIX:
             {
                 // depth_mix.comp: at most 8 states and 4 queries, f32

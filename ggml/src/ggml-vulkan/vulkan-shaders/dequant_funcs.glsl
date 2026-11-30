@@ -55,10 +55,10 @@ vec4 dequantize4(uint ib, uint iqs, uint a_offset) {
 vec4 dequantize4_2aligned(uint ib, uint iqs, uint a_offset) {
     const uint a = data_a_packed32[(a_offset + ib)/2];
     const uint b = data_a_packed32[(a_offset + ib)/2 + 1];
-    return vec4(uintBitsToFloat((a & 0x0000ffff) << 16),
-                uintBitsToFloat( a & 0xffff0000),
-                uintBitsToFloat((b & 0x0000ffff) << 16),
-                uintBitsToFloat( b & 0xffff0000));
+    return vec4(uintBitsToFloat(a << 16),
+                uintBitsToFloat(a & 0xffff0000u),
+                uintBitsToFloat(b << 16),
+                uintBitsToFloat(b & 0xffff0000u));
 }
 #endif
 

@@ -45,6 +45,7 @@ void ggml_compute_forward_sigmoid_back(const struct ggml_compute_params * params
 void ggml_compute_forward_depth_mix(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_conv_step(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rel_mask(const struct ggml_compute_params * params, struct ggml_tensor * dst);
+void ggml_compute_forward_dflash2_conv(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm(const struct ggml_compute_params * params, struct ggml_tensor * dst);
 void ggml_compute_forward_rms_norm_mul_fused(const struct ggml_compute_params * params, struct ggml_tensor * dst_rms_norm, struct ggml_tensor * dst_mul);

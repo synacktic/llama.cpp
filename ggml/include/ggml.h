@@ -438,6 +438,7 @@ extern "C" {
         GGML_OP_DEPTH_MIX,
         GGML_OP_CONV_STEP,
         GGML_OP_REL_MASK,
+        GGML_OP_DFLASH2_CONV,
 
         GGML_OP_COUNT,
     };
@@ -1275,6 +1276,18 @@ extern "C" {
             struct ggml_tensor  * mask,
             struct ggml_tensor  * sinks,
             enum ggml_type        type);
+
+    // DFlash2 block-causal grouped dynamic convolution:
+    // hidden [C, n_tokens] f32, dynamic [2*K*n_groups, n_tokens] f32, base [C, K, 2] f32 -> [C, n_tokens] f32
+    GGML_API struct ggml_tensor * ggml_dflash2_conv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * hidden,
+            struct ggml_tensor  * dynamic,
+            struct ggml_tensor  * base,
+            int                   n_blocks,
+            int                   kernel_size,
+            int                   group_size,
+            int                   side);
 
     // situ(a, b) = beta*tanh(a/beta)*sigmoid(a) * (lb > 0 ? lb*tanh(b/lb) : b)
     GGML_API struct ggml_tensor * ggml_situ_split(

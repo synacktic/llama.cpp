@@ -2520,6 +2520,35 @@ struct test_conv_step : public test_case {
     }
 };
 
+// GGML_OP_DFLASH2_CONV (block-causal grouped dynamic convolution)
+struct test_dflash2_conv : public test_case {
+    const int64_t C, block_size, n_blocks, kernel_size, group_size, side;
+
+    std::string vars() override {
+        return VARS_TO_STR6(C, block_size, n_blocks, kernel_size, group_size, side);
+    }
+
+    test_dflash2_conv(int64_t C = 2048, int64_t block_size = 8, int64_t n_blocks = 1,
+                      int64_t kernel_size = 2, int64_t group_size = 16, int64_t side = 0)
+        : C(C), block_size(block_size), n_blocks(n_blocks),
+          kernel_size(kernel_size), group_size(group_size), side(side) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        const int64_t n_tokens = block_size * n_blocks;
+        const int64_t n_groups = C / group_size;
+        ggml_tensor * hidden  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, C, n_tokens);
+        ggml_tensor * dynamic = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 2 * kernel_size * n_groups, n_tokens);
+        ggml_tensor * base    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, C, kernel_size, 2);
+        ggml_set_name(hidden, "hidden");
+        ggml_set_name(dynamic, "dynamic");
+        ggml_set_name(base, "base");
+        ggml_tensor * out = ggml_dflash2_conv(ctx, hidden, dynamic, base,
+                (int) n_blocks, (int) kernel_size, (int) group_size, (int) side);
+        ggml_set_name(out, "out");
+        return out;
+    }
+};
+
 // GGML_OP_DEPTH_MIX (inkling2 attention over depth)
 struct test_depth_mix_op : public test_case {
     const int64_t n;
@@ -12438,6 +12467,14 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_conv_step(8192, 17, 1, 4, silu, 1.0f, 0, 17, true, true));
         test_cases.emplace_back(new test_conv_step(8192, 1024, 1, 4, silu, 1.0f, 0, 0, true, true));
         test_cases.emplace_back(new test_conv_step(300, 65, 2, 4, silu, 1.0f, 0, 5, true, true));
+    }
+
+    for (int side : {0, 1}) {
+        test_cases.emplace_back(new test_dflash2_conv(2048, 8, 1, 2, 16, side));
+        test_cases.emplace_back(new test_dflash2_conv(5120, 8, 1, 2, 16, side));
+        test_cases.emplace_back(new test_dflash2_conv(2560, 4, 2, 2, 32, side));
+        test_cases.emplace_back(new test_dflash2_conv(2048, 1, 1, 2, 16, side));
+        test_cases.emplace_back(new test_dflash2_conv(384,  7, 3, 4, 24, side));
     }
 
     for (int64_t k : {0, 1, 4, 7}) {

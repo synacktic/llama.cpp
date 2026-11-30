@@ -3084,6 +3084,47 @@ void ggml_compute_forward_rel_mask(
     }
 }
 
+void ggml_compute_forward_dflash2_conv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    const ggml_tensor * hidden  = dst->src[0];
+    const ggml_tensor * dynamic = dst->src[1];
+    const ggml_tensor * base    = dst->src[2];
+
+    const int64_t C           = hidden->ne[0];
+    const int64_t n_tokens    = hidden->ne[1];
+    const int64_t n_blocks    = ggml_get_op_params_i32(dst, 0);
+    const int64_t kernel_size = ggml_get_op_params_i32(dst, 1);
+    const int64_t group_size  = ggml_get_op_params_i32(dst, 2);
+    const int64_t side        = ggml_get_op_params_i32(dst, 3);
+    const int64_t block_size  = n_tokens / n_blocks;
+    const int64_t n_groups    = C / group_size;
+
+    const float * h_ptr   = (const float *) hidden->data;
+    const float * dyn_ptr = (const float *) dynamic->data;
+    const float * b_ptr   = (const float *) base->data;
+    float       * d_ptr   = (float       *) dst->data;
+
+    const float * b_side = b_ptr + side * kernel_size * C;
+
+    for (int64_t t = params->ith; t < n_tokens; t += params->nth) {
+        const int64_t p      = t % block_size;
+        const int64_t n_taps = std::min(kernel_size, p + 1);
+        const float * d_row  = dyn_ptr + (t * 2 + side) * kernel_size * n_groups;
+        float       * out    = d_ptr + t * C;
+
+        for (int64_t c = 0; c < C; ++c) {
+            const int64_t g = c / group_size;
+            float sum = 0.0f;
+            for (int64_t tap = 0; tap < n_taps; ++tap) {
+                const float w = b_side[tap * C + c] + d_row[tap * n_groups + g];
+                sum += w * h_ptr[(t - tap) * C + c];
+            }
+            out[c] = sum;
+        }
+    }
+}
+
 // ggml_compute_forward_sigmoid_back
 
 static void ggml_compute_forward_sigmoid_back_f32(

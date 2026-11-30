@@ -1,0 +1,52 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+
+// Fused DFlash2 block-causal grouped dynamic convolution:
+//   dst[c, t] = sum_{tap=0}^{min(K, (t % block_size) + 1) - 1}
+//       (base[c, tap, side] + dyn[c / group_size, tap, side, t]) * hidden[c, t - tap]
+// Replaces 9-17 tiny CONT/REPEAT/PAD/MUL/ADD dispatches per conv call with 1 dispatch.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter
+{
+    uint C;
+    uint n_tokens;
+    uint block_size;
+    uint kernel_size;
+    uint group_size;
+    uint n_groups;
+    uint side;
+    uint h_offset;
+    uint dyn_offset;
+    uint base_offset;
+    uint d_offset;
+};
+
+layout(binding = 0, std430) readonly  buffer H { float data_h[]; };
+layout(binding = 1, std430) readonly  buffer Y { float data_dyn[]; };
+layout(binding = 2, std430) readonly  buffer B { float data_base[]; };
+layout(binding = 3, std430) writeonly buffer D { float data_d[]; };
+
+void main() {
+    const uint c = gl_GlobalInvocationID.x;
+    const uint t = gl_GlobalInvocationID.y;
+    if (c >= C || t >= n_tokens) {
+        return;
+    }
+
+    const uint p = t % block_size;
+    const uint g = c / group_size;
+    const uint n_taps = min(kernel_size, p + 1u);
+    const uint base_side = base_offset + side * kernel_size * C + c;
+    const uint dyn_base  = dyn_offset  + (t * 2u + side) * kernel_size * n_groups + g;
+
+    float sum = 0.0f;
+    for (uint tap = 0u; tap < n_taps; ++tap) {
+        const float w = data_base[base_side + tap * C] + data_dyn[dyn_base + tap * n_groups];
+        sum += w * data_h[h_offset + (t - tap) * C + c];
+    }
+
+    data_d[d_offset + t * C + c] = sum;
+}

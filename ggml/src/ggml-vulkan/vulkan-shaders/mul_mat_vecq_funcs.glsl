@@ -22,6 +22,9 @@
 #define MMVQ_IQ4_UNPACK iq4_unpack_row
 #define MMVQ_Q8_0_UNPACK q8_0_unpack_row
 #define MMVQ_IQ3S_UNPACK iq3s_unpack_row
+#define MMVQ_IQ2_XXS_UNPACK iq2_xxs_unpack_row
+#define MMVQ_IQ2_XS_UNPACK iq2_xs_unpack_row
+#define MMVQ_IQ2_S_UNPACK iq2_s_unpack_row
 #endif
 
 #if defined(DATA_A_Q2_0)
@@ -196,7 +199,7 @@ FLOAT_TYPE mmvq_dot_product(const uint ib_a, const uint iqs) {
     // 16 quants per call => divide sums by 32/16 = 2
     return mul_q8_1(q_sum, get_dm(ib_a), cache_b_ds, 2);
 }
-#elif (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0)) || defined(DATA_A_MXFP4)
+#elif (defined(DATA_A_QUANT_LEGACY) && !defined(DATA_A_Q8_0) && !defined(DATA_A_Q4_0) && !defined(DATA_A_Q5_0)) || defined(DATA_A_MXFP4)
 FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
     int32_t q_sum = 0;
 #if QUANT_R == 2
@@ -571,9 +574,9 @@ FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
 #endif
 
 #if defined(DATA_A_IQ2_XXS)
-FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
+void MMVQ_IQ2_XXS_UNPACK(const uint ib_a, out i32vec4 w0, out i32vec4 w1, out float db) {
     const uint ib_k = ib_a / 8u;
-    const uint ib32 = (ib_a & 7u) + iqs;
+    const uint ib32 = ib_a & 7u;
 
     const float d = float(MMVQ_DATA_A[ib_k].d);
     const uint qs32 = pack32(u16vec2(
@@ -582,9 +585,9 @@ FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
     const uint signscale = pack32(u16vec2(
         MMVQ_DATA_A_PACKED16[ib_k].qs[4u * ib32 + 2u],
         MMVQ_DATA_A_PACKED16[ib_k].qs[4u * ib32 + 3u]));
-    const float db = d * 0.25f * (0.5f + float(signscale >> 28u));
+    db = d * 0.25f * (0.5f + float(signscale >> 28u));
 
-    int32_t q_sum = 0;
+    int32_t w[8];
     [[unroll]] for (int l = 0; l < 4; ++l) {
         const uint qs = (qs32 >> (8u * uint(l))) & 0xFFu;
         const uint sign7 = bitfieldExtract(signscale, 7 * l, 7);
@@ -592,97 +595,74 @@ FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
         const uvec2 g = iq2xxs_grid[qs];
         // Grid bytes are strictly in {8, 25, 43} (non-zero, <128), so (g ^ mask) + sb is exact int8 negation without byte carry.
         const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
-        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
+        w[2 * l + 0] = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
         const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
-        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
-        q_sum += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
-        q_sum += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
+        w[2 * l + 1] = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
     }
-    return FLOAT_TYPE(db * float(cache_b_ds.x) * float(q_sum));
+    w0 = i32vec4(w[0], w[1], w[2], w[3]);
+    w1 = i32vec4(w[4], w[5], w[6], w[7]);
 }
 #endif
 
 #if defined(DATA_A_IQ2_XS)
-FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
+void MMVQ_IQ2_XS_UNPACK(const uint ib_a, const uint half16, out i32vec4 w, out float db) {
     const uint ib_k = ib_a / 8u;
-    const uint ib32 = (ib_a & 7u) + iqs;
+    const uint ib32 = ib_a & 7u;
 
     const float d = float(MMVQ_DATA_A[ib_k].d);
     const uint scale_raw = uint(MMVQ_DATA_A[ib_k].scales[ib32]);
-    const float db0 = d * (0.125f + 0.25f * float(scale_raw & 0xFu));
-    const float db1 = d * (0.125f + 0.25f * float(scale_raw >> 4u));
+    db = d * (0.125f + 0.25f * float((half16 == 0u) ? (scale_raw & 0xFu) : (scale_raw >> 4u)));
 
-    int32_t q_sum0 = 0;
-    [[unroll]] for (int l = 0; l < 2; ++l) {
-        const uint qs = uint(MMVQ_DATA_A[ib_k].qs[4u * ib32 + uint(l)]);
-        const uint sign7 = qs >> 9u;
-        const uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
-        const uvec2 g = iq2xs_grid[qs & 511u];
-        const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
-        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
-        const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
-        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
-        q_sum0 += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
-        q_sum0 += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
-    }
-    int32_t q_sum1 = 0;
-    [[unroll]] for (int l = 2; l < 4; ++l) {
-        const uint qs = uint(MMVQ_DATA_A[ib_k].qs[4u * ib32 + uint(l)]);
-        const uint sign7 = qs >> 9u;
-        const uint sign8 = sign7 | ((uint(bitCount(sign7)) & 1u) << 7u);
-        const uvec2 g = iq2xs_grid[qs & 511u];
-        const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
-        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
-        const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
-        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
-        q_sum1 += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
-        q_sum1 += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
-    }
-    return FLOAT_TYPE(float(cache_b_ds.x) * (db0 * float(q_sum0) + db1 * float(q_sum1)));
+    const uint base = 4u * ib32 + (half16 << 1u);
+    const uint qs0 = uint(MMVQ_DATA_A[ib_k].qs[base + 0u]);
+    const uint s7_0 = qs0 >> 9u;
+    const uint s8_0 = s7_0 | ((uint(bitCount(s7_0)) & 1u) << 7u);
+    const uvec2 g0 = iq2xs_grid[qs0 & 511u];
+    const uint sb00 = ((s8_0 & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint sb01 = ((s8_0 >> 4u)  * 0x00204081u) & 0x01010101u;
+
+    const uint qs1 = uint(MMVQ_DATA_A[ib_k].qs[base + 1u]);
+    const uint s7_1 = qs1 >> 9u;
+    const uint s8_1 = s7_1 | ((uint(bitCount(s7_1)) & 1u) << 7u);
+    const uvec2 g1 = iq2xs_grid[qs1 & 511u];
+    const uint sb10 = ((s8_1 & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint sb11 = ((s8_1 >> 4u)  * 0x00204081u) & 0x01010101u;
+
+    w = i32vec4(
+        int32_t((g0.x ^ (sb00 * 0xFFu)) + sb00),
+        int32_t((g0.y ^ (sb01 * 0xFFu)) + sb01),
+        int32_t((g1.x ^ (sb10 * 0xFFu)) + sb10),
+        int32_t((g1.y ^ (sb11 * 0xFFu)) + sb11));
 }
 #endif
 
 #if defined(DATA_A_IQ2_S)
-FLOAT_TYPE MMVQ_DOT_FN(const uint ib_a, const uint iqs) {
+void MMVQ_IQ2_S_UNPACK(const uint ib_a, const uint half16, out i32vec4 w, out float db) {
     const uint ib_k = ib_a / 8u;
-    const uint ib32 = (ib_a & 7u) + iqs;
+    const uint ib32 = ib_a & 7u;
 
     const float d = float(MMVQ_DATA_A[ib_k].d);
     const uint scale_raw = uint(MMVQ_DATA_A[ib_k].scales[ib32]);
-    const float db0 = d * (0.125f + 0.25f * float(scale_raw & 0xFu));
-    const float db1 = d * (0.125f + 0.25f * float(scale_raw >> 4u));
-    const uint qh = uint(MMVQ_DATA_A[ib_k].qh[ib32]);
+    db = d * (0.125f + 0.25f * float((half16 == 0u) ? (scale_raw & 0xFu) : (scale_raw >> 4u)));
+    const uint qh = uint(MMVQ_DATA_A[ib_k].qh[ib32]) >> (half16 << 2u);
 
-    const uint qs01 = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[2u * ib32 + 0u]);
-    const uint s01  = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[16u + 2u * ib32 + 0u]);
-    int32_t q_sum0 = 0;
-    [[unroll]] for (int l = 0; l < 2; ++l) {
-        const uint q_lo = (qs01 >> (8u * uint(l))) & 0xFFu;
-        const uint q_hi = ((qh >> (2u * uint(l))) & 3u) << 8u;
-        const uint sign8 = (s01 >> (8u * uint(l))) & 0xFFu;
-        const uvec2 g = iq2s_grid[q_lo | q_hi];
-        const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
-        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
-        const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
-        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
-        q_sum0 += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
-        q_sum0 += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
-    }
-    const uint qs23 = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[2u * ib32 + 1u]);
-    const uint s23  = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[16u + 2u * ib32 + 1u]);
-    int32_t q_sum1 = 0;
-    [[unroll]] for (int l = 2; l < 4; ++l) {
-        const uint q_lo = (qs23 >> (8u * uint(l - 2))) & 0xFFu;
-        const uint q_hi = ((qh >> (2u * uint(l))) & 3u) << 8u;
-        const uint sign8 = (s23 >> (8u * uint(l - 2))) & 0xFFu;
-        const uvec2 g = iq2s_grid[q_lo | q_hi];
-        const uint sb0 = ((sign8 & 0xFu) * 0x00204081u) & 0x01010101u;
-        const int32_t w0 = int32_t((g.x ^ (sb0 * 0xFFu)) + sb0);
-        const uint sb1 = ((sign8 >> 4u) * 0x00204081u) & 0x01010101u;
-        const int32_t w1 = int32_t((g.y ^ (sb1 * 0xFFu)) + sb1);
-        q_sum1 += dotPacked4x8EXT(w0, cache_b_qs[2 * l + 0]);
-        q_sum1 += dotPacked4x8EXT(w1, cache_b_qs[2 * l + 1]);
-    }
-    return FLOAT_TYPE(float(cache_b_ds.x) * (db0 * float(q_sum0) + db1 * float(q_sum1)));
+    const uint qs_pair = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[2u * ib32 + half16]);
+    const uint s_pair  = uint(MMVQ_DATA_A_PACKED16[ib_k].qs[16u + 2u * ib32 + half16]);
+
+    const uint sign8_0 = s_pair & 0xFFu;
+    const uvec2 g0 = iq2s_grid[(qs_pair & 0xFFu) | ((qh & 3u) << 8u)];
+    const uint sb00 = ((sign8_0 & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint sb01 = ((sign8_0 >> 4u)  * 0x00204081u) & 0x01010101u;
+
+    const uint sign8_1 = s_pair >> 8u;
+    const uvec2 g1 = iq2s_grid[(qs_pair >> 8u) | (((qh >> 2u) & 3u) << 8u)];
+    const uint sb10 = ((sign8_1 & 0xFu) * 0x00204081u) & 0x01010101u;
+    const uint sb11 = ((sign8_1 >> 4u)  * 0x00204081u) & 0x01010101u;
+
+    w = i32vec4(
+        int32_t((g0.x ^ (sb00 * 0xFFu)) + sb00),
+        int32_t((g0.y ^ (sb01 * 0xFFu)) + sb01),
+        int32_t((g1.x ^ (sb10 * 0xFFu)) + sb10),
+        int32_t((g1.y ^ (sb11 * 0xFFu)) + sb11));
 }
 #endif
