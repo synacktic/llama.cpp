@@ -153,11 +153,21 @@ bool common_speculative_are_compatible(
             return false;
         }
 
+        int n_special_renames = 0;
         for (int i = SPEC_VOCAB_CHECK_START_TOKEN_ID; i < std::min(n_vocab_tgt, n_vocab_dft); ++i) {
             const char * token_text_tgt = llama_vocab_get_text(vocab_tgt, i);
             const char * token_text_dft = llama_vocab_get_text(vocab_dft, i);
 
             if (std::strcmp(token_text_tgt, token_text_dft) != 0) {
+                // Allow a small number of renamed reserved/control/user-defined special tokens
+                // (e.g. Hermes 4 renaming Llama-3 <|reserved_special_token_N|> to <think>/<tool_call>);
+                // normal vocabulary IDs must still match 1:1 and target verification stays lossless.
+                const int special_mask = LLAMA_TOKEN_ATTR_CONTROL | LLAMA_TOKEN_ATTR_USER_DEFINED | LLAMA_TOKEN_ATTR_UNUSED;
+                if ((llama_vocab_get_attr(vocab_tgt, i) & special_mask) != 0 &&
+                    (llama_vocab_get_attr(vocab_dft, i) & special_mask) != 0 &&
+                    ++n_special_renames <= 64) {
+                    continue;
+                }
                 SPC_DBG("draft model vocab must match target model to use speculation but "
                         "token %d content differs - target '%s', draft '%s'\n", i,
                         common_token_to_piece(vocab_tgt, i).c_str(),
@@ -226,6 +236,13 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
     std::vector<float> zeros;
     bool zeros_warned = false; // the substitution is reported once
 
+    int32_t     n_vocab_dft  = 0;
+    llama_token fallback_tok = 0;
+
+    llama_token map_draft_token(llama_token tok) const {
+        return (tok >= 0 && tok < n_vocab_dft) ? tok : fallback_tok;
+    }
+
     std::vector<common_sampler_ptr> smpls;
 
     std::vector<common_params_sampling> smpls_cfg;
@@ -240,6 +257,10 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
         if (!ctx_dft) {
             throw std::runtime_error("draft-simple requires a draft context");
         }
+
+        const llama_vocab * vocab_dft = llama_model_get_vocab(llama_get_model(ctx_dft));
+        n_vocab_dft  = llama_vocab_n_tokens(vocab_dft);
+        fallback_tok = llama_vocab_eos(vocab_dft) != LLAMA_TOKEN_NULL ? llama_vocab_eos(vocab_dft) : 0;
 
         zeros.assign(llama_model_n_embd_inp(llama_get_model(ctx_dft)), 0.0f);
 
@@ -313,7 +334,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             const auto & t = batch_in.tokens[k];
             const bool output = k == n_tokens - 1;
             if (t.id != LLAMA_TOKEN_NULL) {
-                const int32_t idx = batch.add(t.id, t.pos[0], t.seq_id, output);
+                const int32_t idx = batch.add(map_draft_token(t.id), t.pos[0], t.seq_id, output);
                 if (t.embd.data) {
                     batch.set_embd(idx, t.embd);
                 }
@@ -382,7 +403,7 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
-            batch.add(dp.id_last, dp.pos0, seq_id, true);
+            batch.add(map_draft_token(dp.id_last), dp.pos0, seq_id, true);
         }
 
         int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
