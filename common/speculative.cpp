@@ -1308,7 +1308,7 @@ public:
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
             for (int32_t i = 0; i < n_block_tokens; ++i) {
-                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, true);
+                batch.add(i == 0 ? dp.id_last : mask_token_id, n + i, seq_id, i > 0);
             }
         }
 
@@ -1337,6 +1337,8 @@ public:
             auto & result = *dp.result;
 
             // greedily read the predicted block at this sequence's noise positions 1..n_block_tokens-1
+            // prune using cumulative survival probability so marginal verify cost matches expected gain
+            float cum_p = 1.0f;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 common_sampler_sample(smpl, ctx_dft, beg + i, true);
 
@@ -1350,8 +1352,11 @@ public:
 
                 const llama_token id = cur_p->data[0].id;
 
-                if (cur_p->data[0].p < params.p_min) {
-                    break;
+                if (params.p_min > 0.0f) {
+                    cum_p *= cur_p->data[0].p;
+                    if (cum_p < params.p_min) {
+                        break;
+                    }
                 }
 
                 common_sampler_accept(smpl, id, true);
@@ -1691,6 +1696,10 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     // probabilistic drafting: one generator per sequence and the seed it was last seeded with (-1: reseed)
     std::vector<std::mt19937> dflash2_rng;
     std::vector<int64_t>      dflash2_seed;
+    // two-state adaptive block size (shrinks draft compute on low-acceptance prose, upshifts on confident runs)
+    std::vector<float>        dflash2_ema_acc;
+    std::vector<bool>         dflash2_low_mode;
+    std::vector<bool>         dflash2_did_draft;
 
     common_speculative_impl_draft_dflash2(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl_draft_dflash(params, n_seq, COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH2)
@@ -1698,6 +1707,9 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
         selector_top_k = llama_model_dflash_selector_top_k(llama_get_model(this->params.ctx_dft));
         dflash2_rng.resize(n_seq);
         dflash2_seed.assign(n_seq, -1);
+        dflash2_ema_acc.assign(n_seq, (float) this->params.n_max);
+        dflash2_low_mode.assign(n_seq, false);
+        dflash2_did_draft.assign(n_seq, false);
 
         // DFlash2 reads its selector lattice from h_nextn and never consumes raw logits
         init({
@@ -1711,10 +1723,34 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
         if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
             // reseed per request rather than per round, or two identical requests differ
-            dflash2_seed[seq_id] = -1;
+            dflash2_seed[seq_id]      = -1;
+            dflash2_ema_acc[seq_id]   = (float) params.n_max;
+            dflash2_low_mode[seq_id]  = false;
+            dflash2_did_draft[seq_id] = false;
         }
 
         common_speculative_impl_draft_dflash::begin(seq_id, prompt);
+    }
+
+    void accept(llama_seq_id seq_id, uint16_t n_accepted, bool is_other) override {
+        if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
+            return;
+        }
+        if (is_other || !dflash2_did_draft[seq_id]) {
+            dflash2_did_draft[seq_id] = false;
+            return;
+        }
+        dflash2_did_draft[seq_id] = false;
+        const int32_t n_draft_low = std::min(params.n_max, 3);
+        dflash2_ema_acc[seq_id] = 0.70f * dflash2_ema_acc[seq_id] + 0.30f * (float) n_accepted;
+        if (dflash2_low_mode[seq_id]) {
+            if ((int32_t) n_accepted >= n_draft_low || dflash2_ema_acc[seq_id] >= 1.85f) {
+                dflash2_low_mode[seq_id] = false;
+                dflash2_ema_acc[seq_id]  = std::max(dflash2_ema_acc[seq_id], 2.5f);
+            }
+        } else if (dflash2_ema_acc[seq_id] < 1.30f) {
+            dflash2_low_mode[seq_id] = true;
+        }
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -1737,7 +1773,8 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
 
             const int32_t n = (int32_t) dp.pos0;
 
-            const int32_t n_draft = params.n_max;
+            const int32_t n_draft_low = std::min(params.n_max, 3);
+            const int32_t n_draft = (params.p_min > 0.0f && dflash2_low_mode[seq_id]) ? n_draft_low : params.n_max;
             const int32_t n_block_tokens = n_draft + 1;
             i_block_beg[seq_id] = batch.size();
             n_block    [seq_id] = n_block_tokens;
@@ -1772,7 +1809,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             GGML_ASSERT(lattice && "DFlash2 selector produced no lattice");
 
             // DFlash2 can instead sample each step and hand q to the verifier for rejection sampling
-            const bool sample = params.probabilistic && dp.result_q;
+            const bool sample = params.probabilistic && dp.result_q && dp.temp > 0.0f;
 
             // greedy keeps temperature 1, sampling uses the target's
             const float temp = sample ? dp.temp : 1.0f;
@@ -1787,6 +1824,7 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
             std::vector<int32_t> sorted_idx;
 
             int32_t predecessor = 0;
+            float   cum_p       = 1.0f;
             for (int32_t i = 1; i < n_block_tokens; ++i) {
                 const float * row = lattice + (size_t) (beg + i) * n_embd_dec;
                 const int32_t top_k = selector_top_k;
@@ -1802,8 +1840,20 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                         probs[k] = std::exp((scores[k] - scores[predecessor]) / temp);
                         sum += probs[k];
                     }
-                    if (1.0f / sum < params.p_min) {
-                        break;
+                    // cumulative survival probability pruning at T >= 1.0 (unbiased: decided before sampling x_i;
+                    // avoids low target temperature inflating top-1 draft confidence)
+                    if (params.p_min > 0.0f) {
+                        float sum_p = sum;
+                        if (temp < 1.0f) {
+                            sum_p = 0.0f;
+                            for (int32_t k = 0; k < top_k; ++k) {
+                                sum_p += std::exp(scores[k] - scores[predecessor]);
+                            }
+                        }
+                        cum_p *= 1.0f / sum_p;
+                        if (cum_p < params.p_min) {
+                            break;
+                        }
                     }
                     for (int32_t k = 0; k < top_k; ++k) {
                         probs[k] /= sum;
@@ -1840,6 +1890,13 @@ struct common_speculative_impl_draft_dflash2 final : public common_speculative_i
                 result.clear();
                 if (sample) {
                     dp.result_q->clear();
+                }
+            }
+            dflash2_did_draft[seq_id] = !result.empty();
+            if (result.empty() && params.p_min > 0.0f) {
+                dflash2_ema_acc[seq_id] *= 0.70f;
+                if (dflash2_ema_acc[seq_id] < 1.30f) {
+                    dflash2_low_mode[seq_id] = true;
                 }
             }
         }

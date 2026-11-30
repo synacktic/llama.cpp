@@ -569,9 +569,13 @@ ggml_tensor * llama_model_dflash::graph_base::build_logits(ggml_tensor * cur) {
     if (trunc_head) {
         ggml_tensor * w = ggml_view_2d(ctx0, output, output->ne[0], mtp_head_rows, output->nb[1], 0);
         cur = ggml_mul_mat(ctx0, w, cur);
-        const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
-        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab - mtp_head_rows, cur->ne[1]), -INFINITY);
-        cur = ggml_concat(ctx0, cur, rest, 0);
+        // DFlash2 feeds t_logits directly into ggml_top_k(ne[0]) with n_outputs == 0; skipping the -INF pad+concat
+        // avoids a full-vocab write and shrinks ggml_top_k proportionally with identical top-k indices.
+        if (!model.dflash_selector_hidden || n_outputs > 0) {
+            const int64_t n_vocab = (int64_t) model.vocab.n_tokens();
+            ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_vocab - mtp_head_rows, cur->ne[1]), -INFINITY);
+            cur = ggml_concat(ctx0, cur, rest, 0);
+        }
     } else {
         cur = build_lora_mm(output, cur, output_s);
 
@@ -624,6 +628,13 @@ llama_model_dflash::graph_dflash::graph_dflash(const llm_graph_params & params) 
 
     ggml_tensor * inp_tokens = build_inp_tokens();
     ggml_tensor * cur        = build_layers(inp_tokens);
+
+    if (n_outputs > 0) {
+        ggml_tensor * inp_out_ids = build_inp_out_ids();
+        if (n_outputs < n_tokens) {
+            cur = ggml_get_rows(ctx0, cur, inp_out_ids);
+        }
+    }
 
     build_logits(cur);
 }
