@@ -75,13 +75,13 @@ void llama_model_deepseek2::load_arch_tensors(llama_model_loader & ml) {
 
     const int64_t n_ff_exp        = hparams.n_ff_exp();
 
-    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, 0);
+    tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, trunk_flags);
 
     // output
-    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, 0);
+    output_norm = create_tensor(tn(LLM_TENSOR_OUTPUT_NORM, "weight"), {n_embd}, trunk_flags);
     // try to load output.weight, if not found, use token_embd (tied embeddings)
     output      = create_tensor(tn(LLM_TENSOR_OUTPUT,      "weight"), {n_embd, n_vocab}, TENSOR_NOT_REQUIRED);
-    if (!output) {
+    if (!output && tok_embd) {
         output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_vocab}, TENSOR_DUPLICATED);
     }
 
@@ -220,6 +220,10 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
         ggml_tensor * tok_embd_w = layer.nextn.embed_tokens
                 ? layer.nextn.embed_tokens
                 : model.tok_embd;
+        if (!tok_embd_w && cparams.ctx_other) {
+            tok_embd_w = llama_get_model(cparams.ctx_other)->tok_embd;
+        }
+        GGML_ASSERT(tok_embd_w && "GLM4 MTP: missing token embeddings");
 
         tok_embd = ggml_get_rows(ctx0, tok_embd_w, inp->tokens);
     } else {
@@ -375,6 +379,9 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
     ggml_tensor * head_norm_w = layer.nextn.shared_head_norm
             ? layer.nextn.shared_head_norm
             : model.output_norm;
+    if (!head_norm_w && cparams.ctx_other) {
+        head_norm_w = llama_get_model(cparams.ctx_other)->output_norm;
+    }
     GGML_ASSERT(head_norm_w && "GLM4 MTP: missing both nextn.shared_head_norm and output_norm");
 
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
@@ -394,9 +401,23 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
             ? layer.nextn.shared_head_head_s
             : model.output_s;
 
+    if (!head_w && cparams.ctx_other) {
+        const auto * model_other = llama_get_model(cparams.ctx_other);
+        head_w = model_other->output;
+        head_s = model_other->output_s;
+    }
+
     GGML_ASSERT(head_w && "GLM4 MTP: missing LM head (nextn.shared_head_head or model.output)");
 
-    cur = build_lora_mm(head_w, cur, head_s);
+    static const int64_t mtp_head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
+    if (mtp_head_rows > 0 && mtp_head_rows < head_w->ne[1] && head_s == nullptr) {
+        ggml_tensor * w = ggml_view_2d(ctx0, head_w, head_w->ne[0], mtp_head_rows, head_w->nb[1], 0);
+        cur = ggml_mul_mat(ctx0, w, cur);
+        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head_w->ne[1] - mtp_head_rows, cur->ne[1]), -INFINITY);
+        cur = ggml_concat(ctx0, cur, rest, 0);
+    } else {
+        cur = build_lora_mm(head_w, cur, head_s);
+    }
     cb(cur, "result_output", -1);
 
     res->t_logits = cur;

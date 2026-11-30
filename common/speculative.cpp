@@ -440,8 +440,9 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // stop drafting more steps when confidence drops below p_min, but keep the already-computed token if >= 0.20
+                const bool stop_low_p = params.p_min > 0.0f && cur_p->data[0].p < params.p_min;
+                if (stop_low_p && cur_p->data[0].p < std::min(params.p_min, 0.20f)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -459,7 +460,8 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if ((params.n_max <= (int) result.size()) ||
+                if (stop_low_p ||
+                    (params.n_max <= (int) result.size()) ||
                     (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
                     drafting[seq_id] = false;
                     n_drafting--;
@@ -2475,8 +2477,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // add drafted token for each sequence
                 const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
 
-                // only collect very high-confidence draft tokens
-                if (cur_p->data[0].p < params.p_min) {
+                // stop drafting more MTP steps when confidence drops below p_min, keeping the already-computed token if >= 0.20
+                const bool stop_low_p = params.p_min > 0.0f && cur_p->data[0].p < params.p_min;
+                if (stop_low_p && cur_p->data[0].p < std::min(params.p_min, 0.20f)) {
                     drafting[seq_id] = false;
                     n_drafting--;
 
@@ -2494,7 +2497,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (stop_low_p || params.n_max <= (int) result.size()) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
