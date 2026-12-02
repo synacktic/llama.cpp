@@ -1,5 +1,12 @@
 #include "models.h"
+#include "../llama-impl.h"
 #include "../llama-memory-hybrid-iswa.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <map>
+#include <vector>
 
 void llama_model_inkling2::load_arch_hparams(llama_model_loader & ml) {
     ml.get_key(LLM_KV_ATTENTION_LAYERNORM_RMS_EPS, hparams.f_norm_rms_eps);
@@ -171,6 +178,304 @@ void llama_model_inkling2::load_arch_tensors(llama_model_loader &) {
         layer.ffn_gate_up_exps = create_tensor(tn(LLM_TENSOR_FFN_GATE_UP_EXPS, "weight", i), {n_embd, 2*n_ff_exp, n_expert}, 0);
         layer.ffn_down_exps    = create_tensor(tn(LLM_TENSOR_FFN_DOWN_EXPS,    "weight", i), {n_ff_exp, n_embd, n_expert}, 0);
     }
+}
+
+void llama_model_inkling2::post_load_data() {
+    auto_fold_tensors(nullptr);
+}
+
+bool llama_model_inkling2::auto_fold_tensors(std::vector<loop_layer> * loops) {
+    if (fold) {
+        return false;
+    }
+    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return false;
+    }
+    if (const char * env = getenv("LLAMA_INK_NO_AUTOFOLD"); env && atoi(env) != 0) {
+        return false;
+    }
+
+    auto safe_buft = [](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
+        if (!t || !t->buffer) {
+            return nullptr;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        return buft;
+    };
+
+    auto read_as_f32 = [](const ggml_tensor * t, std::vector<float> & out) -> bool {
+        if (!t || !t->buffer || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        const size_t n = (size_t) ggml_nelements(t);
+        out.resize(n);
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(t, out.data(), 0, n * sizeof(float));
+            return true;
+        }
+        if (t->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> tmp(n);
+            ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_fp16_t));
+            ggml_fp16_to_fp32_row(tmp.data(), out.data(), (int64_t) n);
+            return true;
+        }
+        if (t->type == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> tmp(n);
+            ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_bf16_t));
+            ggml_bf16_to_fp32_row(tmp.data(), out.data(), (int64_t) n);
+            return true;
+        }
+        return false;
+    };
+
+    auto to_f16_checked = [](const std::vector<float> & src, ggml_fp16_t * dst, float sign) -> bool {
+        for (size_t i = 0; i < src.size(); ++i) {
+            const float v = sign * src[i];
+            if (!std::isfinite(v) || std::fabs(v) > 65504.0f) {
+                return false;
+            }
+            dst[i] = ggml_fp32_to_fp16(v);
+        }
+        return true;
+    };
+
+    struct pending_tensor {
+        ggml_tensor ** slot       = nullptr;
+        ggml_tensor ** clear_slot = nullptr;
+        ggml_type      type       = GGML_TYPE_F32;
+        int64_t        ne0        = 0;
+        int64_t        ne1        = 0;
+        std::string    name;
+        std::vector<uint8_t> bytes;
+        ggml_tensor *  created    = nullptr;
+    };
+
+    std::map<ggml_backend_buffer_type_t, std::vector<pending_tensor>> by_buft;
+
+    const int64_t n_conv   = hparams.n_shortconv_l_cache;
+    const float   s_static = 1.0f / sqrtf((float) (n_conv + 1));
+    const float   rel_clip = hparams.f_relative_clip;
+
+    auto add_conv = [&](ggml_tensor *& slot, bool is_dynamic) -> bool {
+        const ggml_tensor * t = slot;
+        ggml_backend_buffer_type_t buft = safe_buft(t);
+        if (!buft || t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || t->ne[0] != n_conv) {
+            return false;
+        }
+        const int64_t n_ch = t->ne[1];
+        std::vector<float> w((size_t) (n_conv * n_ch));
+        ggml_backend_tensor_get(t, w.data(), 0, w.size() * sizeof(float));
+        for (int64_t c = 0; c < n_ch; ++c) {
+            w[(size_t) (c * n_conv + (n_conv - 1))] += 1.0f;
+            if (!is_dynamic) {
+                for (int64_t k = 0; k < n_conv; ++k) {
+                    w[(size_t) (c * n_conv + k)] *= s_static;
+                }
+            }
+        }
+        pending_tensor pt;
+        pt.slot = &slot;
+        pt.type = GGML_TYPE_F32;
+        pt.ne0  = t->ne[0];
+        pt.ne1  = t->ne[1];
+        pt.name = std::string(t->name) + ".folded";
+        pt.bytes.resize(w.size() * sizeof(float));
+        std::memcpy(pt.bytes.data(), w.data(), pt.bytes.size());
+        by_buft[buft].push_back(std::move(pt));
+        return true;
+    };
+
+    auto add_conv_proj = [&](ggml_tensor *& slot) -> bool {
+        const ggml_tensor * t = slot;
+        ggml_backend_buffer_type_t buft = safe_buft(t);
+        if (!buft || !ggml_is_contiguous(t) || t->ne[1] % n_conv != 0) {
+            return false;
+        }
+        const int64_t n_rows    = t->ne[1];
+        const size_t  row_bytes = ggml_row_size(t->type, t->ne[0]);
+        if (t->nb[1] != row_bytes) {
+            return false;
+        }
+        std::vector<uint8_t> src_raw((size_t) n_rows * row_bytes);
+        ggml_backend_tensor_get(t, src_raw.data(), 0, src_raw.size());
+
+        pending_tensor pt;
+        pt.slot = &slot;
+        pt.type = t->type;
+        pt.ne0  = t->ne[0];
+        pt.ne1  = t->ne[1];
+        pt.name = std::string(t->name) + ".folded";
+        pt.bytes.resize(src_raw.size());
+        for (int64_t r = 0; r < n_rows; ++r) {
+            const int64_t src_r = (n_conv - 1 - (r % n_conv)) + n_conv * (r / n_conv);
+            std::memcpy(pt.bytes.data() + (size_t) r * row_bytes, src_raw.data() + (size_t) src_r * row_bytes, row_bytes);
+        }
+        by_buft[buft].push_back(std::move(pt));
+        return true;
+    };
+
+    for (int i = 0; i < n_layer_phys(); ++i) {
+        auto & layer = layers[i];
+        const bool is_dyn_k = layer.attn_k_conv_proj != nullptr;
+        const bool is_dyn_v = layer.attn_v_conv_proj != nullptr;
+        if (!add_conv(layer.attn_k_conv, is_dyn_k) ||
+            !add_conv(layer.attn_v_conv, is_dyn_v) ||
+            !add_conv(layer.attn_post_conv, false) ||
+            !add_conv(layer.ffn_post_conv,  false)) {
+            return false;
+        }
+        if (is_dyn_k && !add_conv_proj(layer.attn_k_conv_proj)) {
+            return false;
+        }
+        if (is_dyn_v && !add_conv_proj(layer.attn_v_conv_proj)) {
+            return false;
+        }
+
+        // relative-position bias: append zero row and pre-scale by f_relative_clip
+        const ggml_tensor * rb = layer.attn_rel_bias;
+        ggml_backend_buffer_type_t rb_buft = safe_buft(rb);
+        if (!rb_buft || rb->type != GGML_TYPE_F32 || !ggml_is_contiguous(rb)) {
+            return false;
+        }
+        const int64_t n_rel    = rb->ne[0];
+        const int64_t n_extent = rb->ne[1];
+        std::vector<float> rb_in((size_t) (n_rel * n_extent));
+        ggml_backend_tensor_get(rb, rb_in.data(), 0, rb_in.size() * sizeof(float));
+        std::vector<float> rb_out((size_t) (n_rel * (n_extent + 1)), 0.0f);
+        for (size_t j = 0; j < rb_in.size(); ++j) {
+            rb_out[j] = rb_in[j] * rel_clip;
+        }
+        pending_tensor pt_rb;
+        pt_rb.slot = &layer.attn_rel_bias;
+        pt_rb.type = GGML_TYPE_F32;
+        pt_rb.ne0  = n_rel;
+        pt_rb.ne1  = n_extent + 1;
+        pt_rb.name = std::string(rb->name) + ".folded";
+        pt_rb.bytes.resize(rb_out.size() * sizeof(float));
+        std::memcpy(pt_rb.bytes.data(), rb_out.data(), pt_rb.bytes.size());
+        by_buft[rb_buft].push_back(std::move(pt_rb));
+    }
+
+    size_t n_ctrl_folded = 0;
+    if (loops != nullptr) {
+        for (auto & l : *loops) {
+            for (int c = 0; c < LOOP_CTRL_COUNT; ++c) {
+                ggml_tensor *& td = l.ctrl_down[c];
+                ggml_tensor *& tg = l.ctrl_gain[c];
+                ggml_tensor *& tf = l.ctrl_forget[c];
+                ggml_backend_buffer_type_t buft_d = safe_buft(td);
+                ggml_backend_buffer_type_t buft_g = safe_buft(tg);
+                ggml_backend_buffer_type_t buft_f = safe_buft(tf);
+                if (!buft_d || !buft_g || !buft_f || buft_g != buft_f) {
+                    return false;
+                }
+                if (tg->ne[0] != tf->ne[0] || tg->ne[1] != tf->ne[1]) {
+                    return false;
+                }
+                std::vector<float> vd, vg, vf;
+                if (!read_as_f32(td, vd) || !read_as_f32(tg, vg) || !read_as_f32(tf, vf)) {
+                    return false;
+                }
+
+                // ctrl_down -> F16
+                pending_tensor pt_d;
+                pt_d.slot = &td;
+                pt_d.type = GGML_TYPE_F16;
+                pt_d.ne0  = td->ne[0];
+                pt_d.ne1  = td->ne[1];
+                pt_d.name = std::string(td->name) + ".f16";
+                pt_d.bytes.resize(vd.size() * sizeof(ggml_fp16_t));
+                if (!to_f16_checked(vd, reinterpret_cast<ggml_fp16_t *>(pt_d.bytes.data()), 1.0f)) {
+                    return false;
+                }
+                by_buft[buft_d].push_back(std::move(pt_d));
+
+                // ctrl_gain = [-forget; gain] -> F16 {rank, 2*n_embd}
+                pending_tensor pt_g;
+                pt_g.slot       = &tg;
+                pt_g.clear_slot = &tf;
+                pt_g.type       = GGML_TYPE_F16;
+                pt_g.ne0        = tg->ne[0];
+                pt_g.ne1        = 2 * tg->ne[1];
+                pt_g.name       = std::string(tg->name) + ".folded_f16";
+                pt_g.bytes.resize((vf.size() + vg.size()) * sizeof(ggml_fp16_t));
+                auto * dst_f16 = reinterpret_cast<ggml_fp16_t *>(pt_g.bytes.data());
+                if (!to_f16_checked(vf, dst_f16, -1.0f) ||
+                    !to_f16_checked(vg, dst_f16 + vf.size(), 1.0f)) {
+                    return false;
+                }
+                by_buft[buft_g].push_back(std::move(pt_g));
+                n_ctrl_folded++;
+            }
+        }
+    }
+
+    std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> allocated;
+    allocated.reserve(by_buft.size());
+    size_t total_bytes = 0;
+
+    auto cleanup_alloc = [&]() {
+        for (auto & [ctx, buf] : allocated) {
+            if (buf) {
+                ggml_backend_buffer_free(buf);
+            }
+            if (ctx) {
+                ggml_free(ctx);
+            }
+        }
+    };
+
+    for (auto & [buft, items] : by_buft) {
+        ggml_init_params init_p = {
+            /*.mem_size   =*/ (items.size() + 1) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(init_p);
+        if (!ctx) {
+            cleanup_alloc();
+            return false;
+        }
+        for (auto & item : items) {
+            item.created = ggml_new_tensor_2d(ctx, item.type, item.ne0, item.ne1);
+            ggml_set_name(item.created, item.name.c_str());
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) {
+            ggml_free(ctx);
+            cleanup_alloc();
+            return false;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto & item : items) {
+            ggml_backend_tensor_set(item.created, item.bytes.data(), 0, item.bytes.size());
+            total_bytes += item.bytes.size();
+        }
+        allocated.emplace_back(ctx, buf);
+    }
+
+    // Commit atomically
+    for (auto & [ctx, buf] : allocated) {
+        add_aux_buffer(ctx, buf);
+    }
+    for (auto & [_, items] : by_buft) {
+        for (auto & item : items) {
+            *item.slot = item.created;
+            if (item.clear_slot) {
+                *item.clear_slot = nullptr;
+            }
+        }
+    }
+    fold = true;
+
+    LLAMA_LOG_INFO("%s: inkling2 auto-folded %d physical layers (%zu loop controllers -> F16, %.2f MiB aux)\n",
+            __func__, n_layer_phys(), n_ctrl_folded, total_bytes / (1024.0 * 1024.0));
+    return true;
 }
 
 std::unique_ptr<llm_graph_context> llama_model_inkling2::build_arch_graph(const llm_graph_params & params) const {

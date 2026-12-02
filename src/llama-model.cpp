@@ -2335,8 +2335,15 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     }
 
     load_tensors_hadamard();
+    post_load_data();
 
     return true;
+}
+
+void llama_model_base::add_aux_buffer(ggml_context * ctx, ggml_backend_buffer_t buf) {
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(buf);
+    pimpl->ctxs_bufs.emplace_back(ggml_context_ptr(ctx), std::move(buffers));
 }
 
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)

@@ -74,6 +74,15 @@ void llama_model_inkling2_loop::post_arch_tensors(llama_model_loader &) {
     }
 }
 
+void llama_model_inkling2_loop::post_load_data() {
+    if (auto_fold_tensors(&loop_layers)) {
+        // re-sync virtual loop slots to point at the newly folded physical layer tensors
+        for (int il = n_phys; il < (int) hparams.n_layer(); ++il) {
+            layers[il] = layers[layer_phys(il)];
+        }
+    }
+}
+
 std::unique_ptr<llm_graph_context> llama_model_inkling2_loop::build_arch_graph(const llm_graph_params & params) const {
     return std::make_unique<graph>(params);
 }

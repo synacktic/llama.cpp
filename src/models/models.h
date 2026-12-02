@@ -2653,6 +2653,7 @@ struct llama_model_inkling2 : public llama_model_base {
     llama_model_inkling2(const struct llama_model_params & params) : llama_model_base(params) {}
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     // the layers stored in the file
@@ -2673,6 +2674,8 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_gain[LOOP_CTRL_COUNT]   = {};
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
     };
+
+    bool auto_fold_tensors(std::vector<loop_layer> * loops);
 
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
@@ -2730,6 +2733,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
     void post_arch_tensors(llama_model_loader & ml) override;
+    void post_load_data() override;
 
     int n_layer_phys() const override { return n_phys; }
     int layer_phys(int il) const;

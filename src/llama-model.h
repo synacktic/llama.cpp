@@ -1115,6 +1115,9 @@ struct llama_model {
     // optional, runs after the scale pass
     virtual void post_arch_tensors(llama_model_loader &) {}
 
+    // optional, runs after tensor data is loaded into backend buffers (not called when no_alloc)
+    virtual void post_load_data() {}
+
 protected:
     llama_model_params params;
 
@@ -1170,6 +1173,9 @@ struct llama_model_base : public llama_model {
 
     // helper: make the prism.hadamard rotation and sign tensors for the folded weights
     void load_tensors_hadamard();
+
+    // helper: register an auxiliary context and buffer created after load_tensors()
+    void add_aux_buffer(ggml_context * ctx, ggml_backend_buffer_t buf);
 
     // helper: read the SWA pattern as one flag per layer, or as a period expanded by set_swa_pattern
     void load_swa_pattern(llama_model_loader & ml, uint32_t n_pattern, bool dense_first = false);
