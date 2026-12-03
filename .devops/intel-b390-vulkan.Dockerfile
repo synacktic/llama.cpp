@@ -11,6 +11,7 @@ RUN pacman -Syu --noconfirm --needed \
         git \
         shaderc \
         glslang \
+        spirv-headers \
         vulkan-headers \
         vulkan-icd-loader && \
     rm -rf /var/cache/pacman/pkg/*

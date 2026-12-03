@@ -53,7 +53,17 @@ docker run --rm --device /dev/dri -p 8080:8080 --shm-size 4g \
   --no-webui --metrics
 ```
 
-## Verification Status
+## Verification
 
-- Prior Vulkan backend op tests on `b390-top3`: 13,161/13,161 `test-backend-ops` passed on `Vulkan0` (`spirv-val --target-env vulkan1.3` clean).
-- Full `lab.py try` 6-gate validation, auto-fold parity check (`LLAMA_INK_NO_AUTOFOLD=1` vs default), and official `Q4_K_M` perplexity/throughput table: **pending user-approved test run**.
+Measured on **Intel Arc B390** (Core Ultra X7 358H, Panther Lake / Xe3, 64 GB unified LPDDR5X, Mesa 26.2.5 ANV) with unmodified `lmstudio-community/Inkling-2-Mini-GGUF@23c938b0` (`Inkling-2-Mini-Q4_K_M.gguf`, `q8_0` KV, `-fa 1 -b 2048 -ub 1024 -ngl 99`, `GGML_VK_MAX_NODES_PER_SUBMIT=500`):
+
+| Test | `LLAMA_INK_NO_AUTOFOLD=1` | Auto-fold ON (default) | Delta |
+|---|---:|---:|---:|
+| `llama-bench` `pp1024` (`d=0`) | `585.35 ± 4.89` tok/s | **`635.76 ± 3.19` tok/s** | **+8.6%** |
+| `llama-bench` `tg128` (`d=0`) | `23.77 ± 0.03` tok/s | **`25.47 ± 0.17` tok/s** | **+7.2%** |
+| `llama-bench` `pp1024` (`d=32768`) | — | **`349.70 ± 21.33` tok/s** | — |
+| `llama-bench` `tg128` (`d=32768`) | — | **`22.40 ± 0.16` tok/s** | — |
+| `llama-perplexity` (33 chunks, `c=2048`) | `2.6395 ± 0.02804` (`3.59 s/pass`) | **`2.6412 ± 0.02807`** (`3.24 s/pass`) | `+0.06σ` (`+10.8%` speed) |
+
+- Prior Vulkan backend op tests on the base `b390-top3` shader stack: 13,161/13,161 `test-backend-ops` passed on `Vulkan0` (`spirv-val --target-env vulkan1.3` clean).
+- Full 6-gate `local-ai-registry` Lab acceptance results, vision check, and host memory logs live in `local-ai-registry` under `data/sources/inkling2-mini-b390-vulkan/`.
