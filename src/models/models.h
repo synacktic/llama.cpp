@@ -3121,6 +3121,7 @@ struct llama_model_qwen4exp : public llama_model_base {
     uint32_t graph_nodes_per_tensor() const override { return 32; }
 
     bool hc_norm_prescaled = false;
+    ggml_tensor * mtp_head_q = nullptr;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);

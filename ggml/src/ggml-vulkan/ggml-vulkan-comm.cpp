@@ -545,10 +545,12 @@ bool ggml_backend_vk_comm_allreduce_tensor(void * comm_ctx, ggml_tensor ** tenso
         const size_t toffs = vk_tensor_offset(t) + t->view_offs;
 
         vk_context c = ggml_vk_get_compute_ctx(ctx);
+        c->has_transfer_pending = true;
         ggml_vk_sync_buffers(ctx, c);
         if (!(t->flags & GGML_TENSOR_FLAG_COMPUTE)) {
             c->s->buffer->buf.fillBuffer(hbuf->buffer, slot_offs, GGML_PAD(slot_size, 4), 0);
             c->s->buffer->buf.fillBuffer(tbuf->buffer, toffs, nbytes, 0);
+            c->has_transfer_pending = true;
         } else if (wire == GGML_TYPE_F32) {
             ggml_vk_buffer_copy_async(c, hbuf, slot_offs, tbuf, toffs, nbytes);
         } else {

@@ -397,6 +397,7 @@ void llama_model_qwen4exp::post_load_data() {
     std::map<ggml_backend_buffer_type_t, std::vector<pending_tensor>> by_buft;
     size_t n_gate_f16 = 0;
     size_t n_ple_f32  = 0;
+    bool   built_mtp_q = false;
 
     // 1. Auto-cast F32 MoE router weights (ffn_gate_inp) to F16 to halve decode bandwidth
     for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
@@ -519,6 +520,50 @@ void llama_model_qwen4exp::post_load_data() {
         }
     }
 
+    // 4. Optional draft-only quantized MTP LM head (keeps target model.output untouched, owned by llama_model)
+    if (hparams.n_layer_nextn > 0 && output && !output_s && output->buffer && ggml_is_contiguous(output)) {
+        const char * qenv = getenv("LLAMA_MTP_HEAD_QUANT");
+        ggml_type qtype = GGML_TYPE_COUNT;
+        if (qenv && qenv[0]) {
+            if (std::strcmp(qenv, "q2_K") == 0)      qtype = GGML_TYPE_Q2_K;
+            else if (std::strcmp(qenv, "q3_K") == 0) qtype = GGML_TYPE_Q3_K;
+            else if (std::strcmp(qenv, "q4_0") == 0) qtype = GGML_TYPE_Q4_0;
+            else if (std::strcmp(qenv, "q4_K") == 0) qtype = GGML_TYPE_Q4_K;
+        }
+        const auto * src_traits = ggml_get_type_traits(output->type);
+        ggml_backend_buffer_type_t buft = safe_buft(output);
+        if (qtype != GGML_TYPE_COUNT && qtype != output->type && src_traits && src_traits->to_float && buft) {
+            const int64_t ne0 = output->ne[0];
+            const int64_t rows_env = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
+            const int64_t n_rows = (rows_env > 0 && rows_env < output->ne[1]) ? rows_env : output->ne[1];
+            const size_t src_row_bytes = ggml_row_size(output->type, ne0);
+            const size_t dst_row_bytes = ggml_row_size(qtype, ne0);
+            const int64_t chunk_rows = 4096;
+            std::vector<uint8_t> src_buf((size_t) chunk_rows * src_row_bytes);
+            std::vector<float>   f32_buf((size_t) chunk_rows * (size_t) ne0);
+
+            pending_tensor pt;
+            pt.slot   = &mtp_head_q;
+            pt.type   = qtype;
+            pt.ne[0]  = ne0;
+            pt.ne[1]  = n_rows;
+            pt.n_dims = 2;
+            pt.name   = std::string(output->name) + ".mtp_" + ggml_type_name(qtype);
+            pt.bytes.resize((size_t) n_rows * dst_row_bytes);
+
+            for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+                const int64_t nr = std::min(chunk_rows, n_rows - r0);
+                ggml_backend_tensor_get(output, src_buf.data(), (size_t) r0 * src_row_bytes, (size_t) nr * src_row_bytes);
+                for (int64_t r = 0; r < nr; ++r) {
+                    src_traits->to_float(src_buf.data() + (size_t) r * src_row_bytes, f32_buf.data() + (size_t) r * (size_t) ne0, ne0);
+                }
+                ggml_quantize_chunk(qtype, f32_buf.data(), pt.bytes.data() + (size_t) r0 * dst_row_bytes, 0, nr, ne0, nullptr);
+            }
+            by_buft[buft].push_back(std::move(pt));
+            built_mtp_q = true;
+        }
+    }
+
     if (by_buft.empty()) {
         return;
     }
@@ -577,8 +622,9 @@ void llama_model_qwen4exp::post_load_data() {
     }
     hc_norm_prescaled = can_prescale_hc;
 
-    LLAMA_LOG_INFO("%s: qwen4exp auto-folded (%zu router -> F16, %zu hc_norm /%" PRId64 ", %zu ple_conv -> F32, %.2f MiB aux)\n",
+    LLAMA_LOG_INFO("%s: qwen4exp auto-folded (%zu router -> F16, %zu hc_norm /%" PRId64 ", %zu ple_conv -> F32, mtp_head_q=%s, %.2f MiB aux)\n",
             __func__, n_gate_f16, can_prescale_hc ? hc_norm_slots.size() : (size_t) 0, hc, n_ple_f32,
+            built_mtp_q && mtp_head_q ? ggml_type_name(mtp_head_q->type) : "off",
             total_bytes / (1024.0 * 1024.0));
 }
 
@@ -911,7 +957,8 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     e_norm = ggml_repeat_4d(ctx0, ggml_reshape_3d(ctx0, e_norm, n_embd, 1, n_tokens), n_embd, hc, n_tokens, 1);
     cb(e_norm, "mtp_enorm", il);
 
-    ggml_tensor * res_hc = build_lora_mm(layer.nextn.eh_proj, ggml_concat(ctx0, e_norm, h_norm, 0)); // [n_embd, hc, n_tokens]
+    ggml_tensor * eh_in  = ggml_reshape_2d(ctx0, ggml_concat(ctx0, e_norm, h_norm, 0), 2 * n_embd, hc * n_tokens);
+    ggml_tensor * res_hc = ggml_reshape_3d(ctx0, build_lora_mm(layer.nextn.eh_proj, eh_in), n_embd, hc, n_tokens); // [n_embd, hc, n_tokens]
     cb(res_hc, "mtp_eh_proj", il);
 
     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
@@ -938,21 +985,27 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
+    const auto & q4model = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * head_w = model.output;
     ggml_tensor * head_s = model.output_s;
+    ggml_tensor * head_q = q4model.mtp_head_q;
     if (!head_w) {
         GGML_ASSERT(cparams.ctx_other != nullptr);
         const auto * model_other = llama_get_model(cparams.ctx_other);
         head_w = model_other->output;
         head_s = model_other->output_s;
+        head_q = nullptr;
+        if (const auto * q4other = dynamic_cast<const llama_model_qwen4exp *>(model_other)) {
+            head_q = q4other->mtp_head_q;
+        }
     }
     GGML_ASSERT(head_w != nullptr && "qwen4exp MTP requires an output projection");
     static const int64_t mtp_head_rows = getenv("LLAMA_MTP_HEAD_ROWS") ? atoll(getenv("LLAMA_MTP_HEAD_ROWS")) : 0;
-    if (mtp_head_rows > 0 && mtp_head_rows < head_w->ne[1] && head_s == nullptr) {
+    if (head_q != nullptr && head_s == nullptr) {
+        cur = ggml_mul_mat(ctx0, head_q, cur);
+    } else if (mtp_head_rows > 0 && mtp_head_rows < head_w->ne[1] && head_s == nullptr) {
         ggml_tensor * w = ggml_view_2d(ctx0, head_w, head_w->ne[0], mtp_head_rows, head_w->nb[1], 0);
         cur = ggml_mul_mat(ctx0, w, cur);
-        ggml_tensor * rest = ggml_fill(ctx0, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, head_w->ne[1] - mtp_head_rows, cur->ne[1]), -INFINITY);
-        cur = ggml_concat(ctx0, cur, rest, 0);
     } else {
         cur = build_lora_mm(head_w, cur, head_s);
     }

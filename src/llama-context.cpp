@@ -2432,7 +2432,17 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             if (n_outputs) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
-                ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                const int64_t n_vocab_actual = t_logits->ne[0];
+                if (n_vocab_actual == n_vocab) {
+                    ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                } else {
+                    GGML_ASSERT(n_vocab_actual < n_vocab);
+                    for (int64_t r = 0; r < n_outputs; ++r) {
+                        float * row_out = logits_out + r*n_vocab;
+                        std::fill(row_out + n_vocab_actual, row_out + n_vocab, -INFINITY);
+                        ggml_backend_tensor_get_async(backend_res, t_logits, row_out, r*n_vocab_actual*sizeof(float), n_vocab_actual*sizeof(float));
+                    }
+                }
             }
         }
 

@@ -1321,6 +1321,7 @@ struct vk_context_struct {
     std::vector<std::string> debug_labels;
 
     vk_command_pool * p {};
+    bool has_transfer_pending = false;
 };
 
 typedef std::shared_ptr<vk_context_struct> vk_context;
