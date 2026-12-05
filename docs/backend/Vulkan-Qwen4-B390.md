@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Intel Arc B390 (Panther Lake / Xe3) — Vulkan Backend
 
-This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and upstream Qwen4 / Vulkan support `#33626`, `#33380`, `#33221`, `#33197`) adds Intel Xe2/Xe3 Vulkan kernels, Qwen4 Sparse Attention (QSA) fusions, load-time weight auto-folding, and built-in MTP head tuning so unmodified public Hugging Face `Qwen4-35B-A3B` GGUF weights sustain **~38.6 tok/s** generation (`+42%` via built-in MTP) and **>749 tok/s** prefill even at **185K context** on Intel Arc B390 integrated GPUs.
+This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and upstream Qwen4 / Vulkan support `#33626`, `#33380`, `#33221`, `#33197`) adds Intel Xe2/Xe3 Vulkan kernels, Qwen4 Sparse Attention (QSA) fusions, load-time weight auto-folding, transfer-aware compute-only barriers, fused MTP sync+draft, and model-owned quantized MTP head support so unmodified public Hugging Face `Qwen4-35B-A3B` GGUF weights sustain **~40.8 tok/s** generation (`+50.5%` via built-in MTP) and **>749 tok/s** prefill even at **185K context** on Intel Arc B390 integrated GPUs.
 
 ## Key Changes Over Upstream
 
@@ -29,6 +29,12 @@ This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and
 - **`TOP_K_MASK_FA` (`flash_attn_sparse_from_topk.comp` + `SPARSE=2` zero-mask skip + head-major WG mapping)**: a 256-thread SLM 9-stage bitonic sort emits sorted sparse KV indices directly from `TOP_K` in `O(n_top)`, bypassing both the dense `TOP_K_MASK` write and the `O(KV)` `FLASH_ATTN_SPARSE_COMPACT` scan while skipping random mask reads inside `flash_attn_decode_mla_xe.comp`.
 - **Graph-optimizer pattern protection (`ggml_vk_graph_optimize`)**: preserves both 3-op QSA patterns (`keep_pattern`, `add_pattern_alloc_deps`, and lookahead guards) so all **10/10** QSA layers fuse cleanly.
 
+### 6. Compute-Only Barriers, Fused MTP Sync+Draft & Model-Owned Quantized MTP Head (`16bd712ec`)
+- **Transfer-aware `GGML_VK_COMPUTE_BARRIER_ONLY=1`**: tracks `has_transfer_pending` on `vk_context_struct` so compute-to-compute barriers omit transfer stages while buffer copies and fills always emit full transfer+compute barriers (`11,795/11,795` `test-backend-ops` PASS; `+1.6%` decode at zero extra VRAM).
+- **Strided `SIGMOID_MUL` fusion**: relaxes unary+mul contiguity checks to inner-contiguous rows (`nb[0] == ggml_type_size(type)`), fusing all **82/82** `SIGMOID_MUL` ops in Qwen4.
+- **Fused MTP `sync+draft` (`common/speculative.cpp`)**: defers multi-token verify sync rows on pure-KV draft contexts (`COMMON_CONTEXT_SEQ_RM_TYPE_PART`) and merges them with the next `draft()` batch, saving `~1.24–1.45 ms/step` (`+1.4 tok/s`; opt-out via `LLAMA_MTP_NO_FUSE_SYNC=1`).
+- **Model-owned draft-only quantized MTP LM head (`LLAMA_MTP_HEAD_QUANT=q4_K|q3_K|q4_0|q2_K`)**: requantizes only the active `LLAMA_MTP_HEAD_ROWS` slice into an auxiliary buffer owned by `llama_model::add_aux_buffer()` (freed cleanly on unload; target `model.output` stays untouched). Combined with partial-vocab host logit copy (`-inf` tail fill instead of GPU `FILL+CONCAT`) and 2D `eh_proj` reshape, `LLAMA_MTP_HEAD_QUANT=q4_K` with `98304` rows and CPU sampling pushes built-in MTP decode from `38.57 → 40.82 tok/s` (`+5.8%`) while keeping high draft acceptance (`~0.83`).
+
 ## Building From Source (Linux Host)
 
 Mesa 26.2+ (`vulkan-intel`) is required for Intel Panther Lake / Arc B390 ANV support.
@@ -50,6 +56,8 @@ Recommended public weights: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_M` 2-shard sp
 
 ```bash
 LLAMA_MTP_HEAD_ROWS=98304 \
+LLAMA_MTP_HEAD_QUANT=q4_K \
+GGML_VK_COMPUTE_BARRIER_ONLY=1 \
 GGML_VK_MAX_NODES_PER_SUBMIT=500 \
 GGML_VK_RM_IQ=2 \
 llama.cpp/build/bin/llama-server \
@@ -60,7 +68,7 @@ llama.cpp/build/bin/llama-server \
   --ctx-size 262144 --parallel 1 \
   --n-gpu-layers 999 --fit off \
   --flash-attn on --cache-type-k f16 --cache-type-v f16 \
-  --batch-size 4096 --ubatch-size 2048 --ctx-checkpoints 4 \
+  --batch-size 4096 --ubatch-size 2048 --ctx-checkpoints 4 --cache-ram 0 \
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
   --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-p-min 0 --spec-draft-sampling probabilistic \
   --jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
@@ -89,15 +97,17 @@ Measured on **Intel Arc B390** (Core Ultra X7 358H, Panther Lake / Xe3, 64 GB un
 | Configuration | Mean4 (`code/edit/math/prose`) | Story | Vision (`"Red"`) | Startup | Extra Draft File |
 |---|---:|---:|---:|---:|---|
 | Plain (`f16` KV, no spec) | `27.12` tok/s | `27.31` tok/s | PASS (`26.94` t/s) | 15 s | None |
-| **`draft-mtp` (`n=1`, `probabilistic`, `HEAD_ROWS=98304`)** | **`38.57` tok/s (+42.2%)** | **`35.33` tok/s** | **PASS (`34.36` t/s)** | **15 s** | **None (built-in)** |
+| **`draft-mtp` (`n=1`, `prob`, `98304`, `q4_K`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`)** | **`40.82` tok/s (+50.5%)** | **`36.65` tok/s** | **PASS (`37.42` t/s)** | **~17 s** | **None (built-in)** |
+| `draft-mtp` (`n=1`, `prob`, `98304`, `q3_K`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`) | `40.34` tok/s | `36.14` tok/s | PASS (`37.42` t/s) | ~17 s | None (built-in) |
+| `draft-mtp` (`n=1`, `prob`, `98304`, `q4_K` + `--spec-draft-backend-sampling`) | `40.08` tok/s | `36.60` tok/s | — | ~28 s | None (built-in) |
+| `draft-mtp` (`n=1`, `prob`, `98304`, `q4_0`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`) | `39.97` tok/s | `36.64` tok/s | — | ~19 s | None (built-in) |
+| `draft-mtp` (`n=1`, `prob`, `98304`, `Q8_0`, Commit 5 baseline) | `38.57` tok/s (+42.2%) | `35.33` tok/s | PASS (`34.36` t/s) | 15 s | None (built-in) |
 | `ngram-mod,draft-mtp` (`n=1`, `probabilistic`, `98304`) | `38.47` tok/s | `34.74` tok/s | — | 13 s | None |
-| `draft-mtp` (`n=1`, `probabilistic`, `HEAD_ROWS=65536`) | `37.39` tok/s | `35.05` tok/s | — | 15 s | None |
 | `draft-dflash2` (`n=3`, `probabilistic`, `98304`) | `37.31` tok/s (`30.86` prose) | `36.68` tok/s | — | 20 s | Required (`Q8_0`) |
-| `draft-mtp` (`n=1`, `greedy`, `HEAD_ROWS=98304`) | `37.04` tok/s | `35.56` tok/s | — | 13 s | None |
 
 ### 3. Accuracy, Unit Tests & Long-Context Recall
-- **Unit tests**: `264/264` `test-backend-ops -o LIGHTNING_INDEXER` PASS; `534/534` `test-backend-ops -o TOP_K` PASS.
+- **Unit tests**: `11,795/11,795` `test-backend-ops -b Vulkan0 -o MUL,UNARY,RMS_NORM,LIGHTNING_INDEXER,TOP_K,FLASH_ATTN_EXT,MUL_MAT,MUL_MAT_ID,GET_ROWS,CPY,CONT,CONCAT,FILL` PASS with `GGML_VK_COMPUTE_BARRIER_ONLY=1`.
 - **Numerical parity (`LIGHTNING_INDEXER` XMX vs pure FP32)**: full-tensor check across all 50 8K Qwen4 calls (`100M+` elements) matched pure FP32 reference to `<= 6.2e-6` with `512/512` top-512 index overlap; against pure-FP32 ground-truth logits at 8K context, `lightning_indexer_xe.comp` achieved lower KLD (`0.0447`, `Same top p = 95.02%`) than upstream FP16-dot `lightning_indexer.comp` (`0.0482`, `Same top p = 94.75%`).
-- **Commit 5 fusion parity**: 8K KLD vs Commit 4 (`NO_LI_GATHER=1 NO_TKM_FA=1`) is bit-exact (`Same top p = 100.000%`, `RMS Δp = 0.000%`, `Median KLD = 0.000000`).
-- **57K Needle-in-a-Haystack (`57,179` tokens, built-in MTP `n=1`)**: exact recall (`"74921"`) at **`38.12 tok/s`** decode.
+- **Commit 5 & Commit 6 parity**: 8K KLD vs Commit 4 (`NO_LI_GATHER=1 NO_TKM_FA=1`) and with `GGML_VK_COMPUTE_BARRIER_ONLY=1` are bit-exact (`Same top p = 100.000%`, `RMS Δp = 0.000%`).
+- **57K Needle-in-a-Haystack (`57,166` tokens, built-in MTP `n=1` + `COMPUTE_BARRIER_ONLY=1`)**: exact recall (`"74921"`) at **`833.0 tok/s`** prefill and **`37.19 tok/s`** decode.
 - Full 6-gate `local-ai-registry` Lab acceptance results, vision check, and 1 Hz host memory logs live in `local-ai-registry` under `data/sources/qwen4-35b-a3b-b390-vulkan/`.
