@@ -4572,6 +4572,29 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         const std::string name = "lightning_indexer_" + std::string(ggml_type_name(k_type)) + "_k_f32";
         ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_f32[k_type], name.c_str(), lightning_indexer_f32_len, lightning_indexer_f32_data, "main", 5, sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {(uint32_t)k_type, fa_block_bytes(k_type)}, 1, true);
     }
+    if (device->fp16 && device->subgroup_arithmetic && device->subgroup_require_full_support &&
+        device->subgroup_size_control && device->subgroup_min_size <= 16 && device->subgroup_max_size >= 16) {
+        const uint32_t li_t_tiles[3] = { 1u, 2u, 4u };
+        for (uint32_t kf = 0; kf < 2; ++kf) {
+            for (int i = 0; i < 3; ++i) {
+                const std::string name = std::string(kf ? "lightning_indexer_f32_decode_t" : "lightning_indexer_f16_decode_t") + std::to_string(li_t_tiles[i]);
+                ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_decode[kf][i], name.c_str(),
+                    lightning_indexer_f16_decode_len, lightning_indexer_f16_decode_data, "main", 5,
+                    sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {li_t_tiles[i], kf}, 1, false, true, 16);
+            }
+        }
+    }
+#if defined(GGML_VULKAN_COOPMAT_GLSLC_SUPPORT)
+    if (device->xe_fa_support && device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE2 &&
+        device->properties.deviceID != 0xFD80 && device->properties.deviceID != 0xFD81) {
+        for (uint32_t kf = 0; kf < 2; ++kf) {
+            const char * name = kf ? "lightning_indexer_f32_xe_cm1" : "lightning_indexer_f16_xe_cm1";
+            ggml_vk_create_pipeline(device, device->pipeline_lightning_indexer_xe_cm1[kf], name,
+                lightning_indexer_f16_xe_cm1_len, lightning_indexer_f16_xe_cm1_data, "main", 5,
+                sizeof(vk_op_lightning_indexer_push_constants), {1, 1, 1}, {kf}, 1, false, true, 16);
+        }
+    }
+#endif
 
     {
         const uint32_t gdn_sizes[] = {16, 32, 64, 128};
@@ -13414,20 +13437,11 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const ggml_tensor * w = dst->src[2];
     const ggml_tensor * m = dst->src[3];
 
-    vk_pipeline pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
-    GGML_ASSERT(pipeline != nullptr);
-
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
-
     const uint32_t n_kv      = k->ne[2];
     const uint32_t n_heads   = q->ne[1];
     const uint32_t n_tokens  = q->ne[2];
     const uint32_t n_streams = q->ne[3];
     const uint32_t n_masks   = m->ne[3];
-
-    // one workgroup per tile of 64 keys and 8 tokens, see lightning_indexer.comp
-    const uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64);
-    const uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8);
 
     // q, w and dst are f32 and m is f16, so their strides are passed in elements;
     // k may be quantized, so its strides stay in bytes
@@ -13442,6 +13456,35 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
     const uint32_t m_nb3 = m->nb[3] / sizeof(ggml_fp16_t);
     const uint32_t d_nb1 = dst->nb[1] / sizeof(float);
     const uint32_t d_nb3 = dst->nb[3] / sizeof(float);
+
+    const bool k_is_f16_or_f32 = (k->type == GGML_TYPE_F16 || k->type == GGML_TYPE_F32);
+    const uint32_t k_f32_idx   = (k->type == GGML_TYPE_F32) ? 1u : 0u;
+    static const bool no_fast_li = getenv("GGML_VK_NO_FAST_LI") != nullptr;
+    const bool fast_li_ok = !no_fast_li && k_is_f16_or_f32 && q->ne[0] == 128 && k->ne[0] == 128 &&
+                            (k_nb2 & 15u) == 0u && (k_nb3 & 15u) == 0u &&
+                            (ggml_vk_tensor_buffer_offset(ctx, k) & 15u) == 0u &&
+                            (q_nb1 & 3u) == 0u && (q_nb2 & 3u) == 0u && (q_nb3 & 3u) == 0u &&
+                            (ggml_vk_tensor_buffer_offset(ctx, q) & 15u) == 0u;
+
+    vk_pipeline pipeline = nullptr;
+    uint32_t n_tiles_kv = CEIL_DIV(n_kv, 64u);
+    uint32_t n_tiles_t  = CEIL_DIV(n_tokens, 8u);
+
+    if (fast_li_ok && n_tokens <= 4u && ctx->device->pipeline_lightning_indexer_decode[k_f32_idx][0] != nullptr) {
+        const int idx = (n_tokens == 1u) ? 0 : (n_tokens <= 2u ? 1 : 2);
+        pipeline   = ctx->device->pipeline_lightning_indexer_decode[k_f32_idx][idx];
+        n_tiles_kv = CEIL_DIV(n_kv, 16u);
+        n_tiles_t  = 1u;
+    } else if (fast_li_ok && n_tokens >= 16u && ctx->device->pipeline_lightning_indexer_xe_cm1[k_f32_idx] != nullptr) {
+        pipeline   = ctx->device->pipeline_lightning_indexer_xe_cm1[k_f32_idx];
+        n_tiles_kv = CEIL_DIV(n_kv, 64u);
+        n_tiles_t  = CEIL_DIV(n_tokens, 32u);
+    } else {
+        pipeline = ggml_vk_op_get_pipeline(ctx, q, k, w, dst, dst->op);
+    }
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_op_lightning_indexer_push_constants pc = {
         n_kv, n_heads, n_tokens, n_masks,

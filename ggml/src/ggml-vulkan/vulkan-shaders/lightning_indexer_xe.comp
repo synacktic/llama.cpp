@@ -1,0 +1,193 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_EXT_shared_memory_block : enable
+
+// Intel Xe2/Xe3 SIMD16 XMX cooperative-matrix prefill kernel for GGML_OP_LIGHTNING_INDEXER
+// (k = F16, HEAD_SIZE = 128, BK = 64 keys x BT = 32 tokens per 256-thread WG).
+// Fits in 20,608 B SLM (2 WGs / Xe core) with unit-stride coalesced mask reads and dst writes.
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define SG_SIZE   16
+#define BK        64
+#define BT        32
+#define TM        8
+#define TN        16
+#define TK        16
+#define CM1_ELEMS 8
+
+// SLM layout (total = 20,608 bytes <= 24,576 bytes -> 2 WGs / Xe core):
+// - Region K [0 .. 16384):      [8 chunks][64 keys][16 dims] in f16
+// - Region Q [16384 .. 20480):  [4 chunks][32 tokens][16 dims] in f16 (2 halves of 64 dims)
+// - Region W [20480 .. 20608):  [32 tokens] in f32
+const uint SHMEM_BYTES  = 20608u;
+const uint QSH_F16_BASE = 8192u;  // 16384 / 2
+const uint QSH_V4_BASE  = 2048u;  // 16384 / 8
+const uint WSH_F32_BASE = 5120u;  // 20480 / 4
+
+layout(constant_id = 0) const uint K_F32 = 0;
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBufV4   { vec4 q_v4[]; };
+layout(binding = 1) readonly buffer KBufM2x4 { f16mat2x4 k_m2x4[]; };
+layout(binding = 1) readonly buffer KBufV4   { vec4 k_v4[]; };
+layout(binding = 2) readonly buffer WBuf     { float weights[]; };
+layout(binding = 3) readonly buffer MBuf     { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf  { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+shared sh_f16 {
+    float16_t F16sh[SHMEM_BYTES / 2u];
+} F16Poolsh;
+
+shared sh_f16v4 {
+    f16vec4 F16V4sh[SHMEM_BYTES / 8u];
+} F16V4Poolsh;
+
+shared sh_f16m2x4 {
+    f16mat2x4 M2x4sh[SHMEM_BYTES / 16u];
+} F16M2x4Poolsh;
+
+shared sh_f32 {
+    float F32sh[SHMEM_BYTES / 4u];
+} F32Poolsh;
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint sg_k = sg & 3u;  // 0..3 -> 4 x 16 = 64 keys
+    const uint sg_t = sg >> 2u; // 0..3 -> 4 x 8  = 32 tokens
+
+    const uint ik0 = gl_WorkGroupID.x * BK;
+    const uint t0  = gl_WorkGroupID.y * BT;
+    const uint s   = gl_WorkGroupID.z;
+
+    // Stage K tile [64 keys, 128 dims] once -> [8 chunks][64 keys][16 dims] via 16-byte loads.
+    if (K_F32 != 0u) {
+        [[unroll]] for (uint idx = 0u; idx < 8u; ++idx) {
+            const uint fidx  = idx * WG_SIZE + tid;
+            const uint r     = fidx >> 5u; // 0..63
+            const uint c4    = fidx & 31u; // 0..31 (128 / 4)
+            const uint chunk = c4 >> 2u;   // 0..7
+            const uint sub4  = c4 & 3u;    // 0..3
+            const uint dst4  = chunk * (BK * 4u) + r * 4u + sub4;
+            if (ik0 + r < n_kv) {
+                const uint k_off4 = ((ik0 + r) * k_nb2 + s * k_nb3) >> 4u;
+                F16V4Poolsh.F16V4sh[dst4] = f16vec4(k_v4[k_off4 + c4]);
+            } else {
+                F16V4Poolsh.F16V4sh[dst4] = f16vec4(0.0);
+            }
+        }
+    } else {
+        [[unroll]] for (uint idx = 0u; idx < 4u; ++idx) {
+            const uint fidx  = idx * WG_SIZE + tid;
+            const uint r     = fidx >> 4u; // 0..63
+            const uint c8    = fidx & 15u; // 0..15 (128 / 8)
+            const uint chunk = c8 >> 1u;   // 0..7
+            const uint sub   = c8 & 1u;    // 0..1
+            const uint dst_m = chunk * (BK * 2u) + r * 2u + sub;
+            if (ik0 + r < n_kv) {
+                const uint k_off = ((ik0 + r) * k_nb2 + s * k_nb3) >> 4u;
+                F16M2x4Poolsh.M2x4sh[dst_m] = k_m2x4[k_off + c8];
+            } else {
+                F16M2x4Poolsh.M2x4sh[dst_m] = f16mat2x4(0.0);
+            }
+        }
+    }
+    barrier();
+
+    float score[CM1_ELEMS];
+    [[unroll]] for (uint e = 0u; e < CM1_ELEMS; ++e) {
+        score[e] = 0.0f;
+    }
+
+    const uint k_sg_off = sg_k * TN * TK; // key block offset within a [64][16] chunk
+    const uint q_sg_off = sg_t * TM * TK; // token block offset within a [32][16] chunk
+
+    for (uint h = 0u; h < n_heads; ++h) {
+        coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator> QK =
+            coopmat<float, gl_ScopeSubgroup, TM, TN, gl_MatrixUseAccumulator>(0.0f);
+
+        // Load weights for this head alongside first 64 dims of Q.
+        if (tid < BT) {
+            const uint t = t0 + tid;
+            F32Poolsh.F32sh[WSH_F32_BASE + tid] = (t < n_tokens) ? weights[h + t * w_nb1 + s * w_nb3] : 0.0f;
+        }
+
+        [[unroll]] for (uint half_idx = 0u; half_idx < 2u; ++half_idx) {
+            // Stage 64 dims of Q [32 tokens, 64 dims] -> [4 chunks][32 tokens][16 dims].
+            [[unroll]] for (uint idx = 0u; idx < 2u; ++idx) {
+                const uint fidx = idx * WG_SIZE + tid;
+                const uint r    = fidx >> 4u; // 0..31
+                const uint c4   = fidx & 15u; // 0..15 (64 / 4)
+                const uint c    = c4 >> 2u;   // 0..3
+                const uint sub4 = c4 & 3u;    // 0..3
+                const uint dst4 = QSH_V4_BASE + c * (BT * 4u) + r * 4u + sub4;
+                const uint t    = t0 + r;
+                if (t < n_tokens) {
+                    const uint q_off4 = (h * q_nb1 + t * q_nb2 + s * q_nb3) >> 2u;
+                    F16V4Poolsh.F16V4sh[dst4] = f16vec4(q_v4[q_off4 + half_idx * 16u + c4]);
+                } else {
+                    F16V4Poolsh.F16V4sh[dst4] = f16vec4(0.0);
+                }
+            }
+            barrier();
+
+            [[unroll]] for (uint c = 0u; c < 4u; ++c) {
+                coopmat<float16_t, gl_ScopeSubgroup, TM, TK, gl_MatrixUseA> QMat;
+                coopmat<float16_t, gl_ScopeSubgroup, TK, TN, gl_MatrixUseB> KMat;
+                coopMatLoad(QMat, F16Poolsh.F16sh, QSH_F16_BASE + c * (BT * TK) + q_sg_off, TK, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(KMat, F16Poolsh.F16sh, (half_idx * 4u + c) * (BK * TK) + k_sg_off, TK, gl_CooperativeMatrixLayoutColumnMajor);
+                QK = coopMatMulAdd(QMat, KMat, QK);
+            }
+
+            if (half_idx == 0u) {
+                barrier();
+            }
+        }
+
+        [[unroll]] for (uint e = 0u; e < CM1_ELEMS; ++e) {
+            const float w = F32Poolsh.F32sh[WSH_F32_BASE + sg_t * TM + e];
+            score[e] += max(QK[e], 0.0f) * w;
+        }
+
+        if (h + 1u < n_heads) {
+            barrier();
+        }
+    }
+
+    const uint ik = ik0 + sg_k * TN + lane;
+    if (ik < n_kv) {
+        [[unroll]] for (uint e = 0u; e < CM1_ELEMS; ++e) {
+            const uint t = t0 + sg_t * TM + e;
+            if (t < n_tokens) {
+                const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                dst[ik + t * d_nb1 + s * d_nb3] = score[e] + float(mask[mask_offset]);
+            }
+        }
+    }
+}

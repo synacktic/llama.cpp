@@ -1,0 +1,122 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : require
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Fast SIMD16 decode kernel for GGML_OP_LIGHTNING_INDEXER (k = F16, n_tokens <= 4, HEAD_SIZE = 128).
+// Each subgroup owns 1 key (16 keys / WG); each lane reads 8 contiguous f16s via a single 16-byte
+// f16mat2x4 load into registers, then reduces across all heads against SLM-staged Q/W with subgroupAdd.
+#define HEAD_SIZE 128
+#define WG_SIZE   256
+#define SG_SIZE   16
+#define KEYS_WG   (WG_SIZE / SG_SIZE)
+#define H_CHUNK   8
+
+layout(constant_id = 0) const uint T_TILE = 1;
+layout(constant_id = 1) const uint K_F32  = 0;
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) readonly buffer QBufV4   { vec4 q_v4[]; };
+layout(binding = 1) readonly buffer KBufM2x4 { f16mat2x4 k_m2x4[]; };
+layout(binding = 1) readonly buffer KBufV4   { vec4 k_v4[]; };
+layout(binding = 2) readonly buffer WBuf     { float weights[]; };
+layout(binding = 3) readonly buffer MBuf     { float16_t mask[]; };
+layout(binding = 4) writeonly buffer DstBuf  { float dst[]; };
+
+layout(push_constant) uniform PushConstants {
+    uint n_kv;
+    uint n_heads;
+    uint n_tokens;
+    uint n_masks;
+    uint q_nb1;
+    uint q_nb2;
+    uint q_nb3;
+    uint k_nb2;
+    uint k_nb3;
+    uint w_nb1;
+    uint w_nb3;
+    uint m_nb1;
+    uint m_nb3;
+    uint d_nb1;
+    uint d_nb3;
+};
+
+shared f16vec4 q_sh[T_TILE][H_CHUNK][HEAD_SIZE / 4];
+shared float   w_sh[T_TILE][H_CHUNK];
+
+void main() {
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint ik   = gl_WorkGroupID.x * KEYS_WG + sg;
+    const uint s    = gl_WorkGroupID.z;
+
+    f16vec4 k0 = f16vec4(0.0);
+    f16vec4 k1 = f16vec4(0.0);
+    if (ik < n_kv) {
+        const uint k_off = (ik * k_nb2 + s * k_nb3) >> 4u;
+        if (K_F32 != 0u) {
+            k0 = f16vec4(k_v4[k_off + lane * 2u + 0u]);
+            k1 = f16vec4(k_v4[k_off + lane * 2u + 1u]);
+        } else {
+            const f16mat2x4 km = k_m2x4[k_off + lane];
+            k0 = km[0];
+            k1 = km[1];
+        }
+    }
+
+    float score[T_TILE];
+    [[unroll]] for (uint t = 0u; t < T_TILE; ++t) {
+        score[t] = 0.0f;
+    }
+
+    for (uint h0 = 0u; h0 < n_heads; h0 += H_CHUNK) {
+        const uint h_cnt = min(H_CHUNK, n_heads - h0);
+        const uint total_q = T_TILE * h_cnt * (HEAD_SIZE / 4u);
+        for (uint i = tid; i < total_q; i += WG_SIZE) {
+            const uint c4 = i & 31u;
+            const uint th = i >> 5u;
+            const uint hh = th % h_cnt;
+            const uint t  = th / h_cnt;
+            if (t < n_tokens) {
+                const uint q_off4 = ((h0 + hh) * q_nb1 + t * q_nb2 + s * q_nb3) >> 2u;
+                q_sh[t][hh][c4] = f16vec4(q_v4[q_off4 + c4]);
+            } else {
+                q_sh[t][hh][c4] = f16vec4(0.0);
+            }
+        }
+        if (tid < T_TILE * h_cnt) {
+            const uint hh = tid % h_cnt;
+            const uint t  = tid / h_cnt;
+            w_sh[t][hh] = (t < n_tokens) ? weights[(h0 + hh) + t * w_nb1 + s * w_nb3] : 0.0f;
+        }
+        barrier();
+
+        for (uint hh = 0u; hh < h_cnt; ++hh) {
+            [[unroll]] for (uint t = 0u; t < T_TILE; ++t) {
+                const f16vec4 q0 = q_sh[t][hh][lane * 2u + 0u];
+                const f16vec4 q1 = q_sh[t][hh][lane * 2u + 1u];
+                const float part = dot(vec4(k0), vec4(q0)) + dot(vec4(k1), vec4(q1));
+                const float qk = subgroupAdd(part);
+                score[t] += max(qk, 0.0f) * w_sh[t][hh];
+            }
+        }
+
+        if (h0 + H_CHUNK < n_heads) {
+            barrier();
+        }
+    }
+
+    if (lane == 0u && ik < n_kv) {
+        [[unroll]] for (uint t = 0u; t < T_TILE; ++t) {
+            if (t < n_tokens) {
+                const uint mask_offset = ik + t * m_nb1 + (s % n_masks) * m_nb3;
+                dst[ik + t * d_nb1 + s * d_nb3] = score[t] + float(mask[mask_offset]);
+            }
+        }
+    }
+}
