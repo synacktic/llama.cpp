@@ -629,7 +629,13 @@ static constexpr std::initializer_list<ggml_op> mm_swiglu_pattern   { GGML_OP_MU
 static constexpr std::initializer_list<ggml_op> mmid_swiglu_pattern { GGML_OP_MUL_MAT_ID, GGML_OP_MUL_MAT_ID, GGML_OP_GLU };
 
 // scale_out*sigmoid(scale_in*x) as the hc_post weights (qwen4exp hc_combine)
-static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+static constexpr std::initializer_list<ggml_op> hc_post_gate_pattern  { GGML_OP_SCALE, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+// scale_out*sigmoid(x) when 1/hc was applied before splitting w_down_inject (qwen4exp merged hc_combine)
+static constexpr std::initializer_list<ggml_op> hc_post_gate3_pattern { GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
+// dilated depthwise 1D conv + silu via im2col+mul_mat+permute+cont+silu (qwen4exp PLE conv)
+static constexpr std::initializer_list<ggml_op> ple_conv_silu_pattern {
+    GGML_OP_IM2COL, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_PERMUTE, GGML_OP_CONT, GGML_OP_RESHAPE, GGML_OP_UNARY
+};
 
 static constexpr std::initializer_list<ggml_op> hc_pre_affine_pattern  { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_PRE };
 static constexpr std::initializer_list<ggml_op> hc_post_affine_pattern { GGML_OP_MUL, GGML_OP_ADD, GGML_OP_UNARY, GGML_OP_SCALE, GGML_OP_DSV4_HC_POST };
@@ -639,6 +645,20 @@ static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate_edges {
     { 1, 0, 0 }, // sigmoid->src[0] == scale
     { 2, 0, 1 }, // scale->src[0]   == sigmoid
     { 3, 2, 2 }, // hc_post->src[2] == scale (post)
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> hc_post_gate3_edges {
+    { 1, 0, 0 }, // scale->src[0]   == sigmoid
+    { 2, 2, 1 }, // hc_post->src[2] == scale (post)
+};
+
+static constexpr std::initializer_list<std::array<int, 3>> ple_conv_silu_edges {
+    { 1, 0, 0 }, // reshape1->src[0] == im2col
+    { 2, 1, 1 }, // mul_mat->src[1]  == reshape1
+    { 3, 0, 2 }, // permute->src[0]  == mul_mat
+    { 4, 0, 3 }, // cont->src[0]     == permute
+    { 5, 0, 4 }, // reshape2->src[0] == cont
+    { 6, 0, 5 }, // silu->src[0]     == reshape2
 };
 
 static constexpr std::initializer_list<std::array<int, 3>> topk_moe_early_softmax_norm_edges {
@@ -1461,6 +1481,7 @@ struct ggml_backend_vk_context {
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
+    bool fused_ple_conv_silu {};
     bool fused_hc_pre_affine {};
     bool fused_hc_post_affine {};
     bool fused_rms_norm_mul_mat_f32 {};

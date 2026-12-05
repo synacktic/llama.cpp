@@ -7,6 +7,8 @@
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
+#include <cstring>
+#include <map>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
 static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
@@ -336,6 +338,250 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
     }
 }
 
+void llama_model_qwen4exp::post_load_data() {
+    if (split_mode() == LLAMA_SPLIT_MODE_TENSOR) {
+        return;
+    }
+    if (const char * env = getenv("LLAMA_QWEN4_NO_FOLD"); env && atoi(env) != 0) {
+        return;
+    }
+
+    auto safe_buft = [](const ggml_tensor * t) -> ggml_backend_buffer_type_t {
+        if (!t || !t->buffer) {
+            return nullptr;
+        }
+        ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(t->buffer);
+        if (ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft)) {
+            if (ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                buft = ggml_backend_dev_buffer_type(dev);
+            }
+        }
+        return buft;
+    };
+
+    auto read_as_f32 = [](const ggml_tensor * t, std::vector<float> & out) -> bool {
+        if (!t || !t->buffer || !ggml_is_contiguous(t)) {
+            return false;
+        }
+        const size_t n = (size_t) ggml_nelements(t);
+        out.resize(n);
+        if (t->type == GGML_TYPE_F32) {
+            ggml_backend_tensor_get(t, out.data(), 0, n * sizeof(float));
+            return true;
+        }
+        if (t->type == GGML_TYPE_F16) {
+            std::vector<ggml_fp16_t> tmp(n);
+            ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_fp16_t));
+            ggml_fp16_to_fp32_row(tmp.data(), out.data(), (int64_t) n);
+            return true;
+        }
+        if (t->type == GGML_TYPE_BF16) {
+            std::vector<ggml_bf16_t> tmp(n);
+            ggml_backend_tensor_get(t, tmp.data(), 0, n * sizeof(ggml_bf16_t));
+            ggml_bf16_to_fp32_row(tmp.data(), out.data(), (int64_t) n);
+            return true;
+        }
+        return false;
+    };
+
+    struct pending_tensor {
+        ggml_tensor ** slot = nullptr;
+        ggml_type      type = GGML_TYPE_F32;
+        int64_t        ne[4] = { 1, 1, 1, 1 };
+        int            n_dims = 2;
+        std::string    name;
+        std::vector<uint8_t> bytes;
+        ggml_tensor *  created = nullptr;
+    };
+
+    std::map<ggml_backend_buffer_type_t, std::vector<pending_tensor>> by_buft;
+    size_t n_gate_f16 = 0;
+    size_t n_ple_f32  = 0;
+
+    // 1. Auto-cast F32 MoE router weights (ffn_gate_inp) to F16 to halve decode bandwidth
+    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+        ggml_tensor *& g = layers[il].ffn_gate_inp;
+        if (!g || g->type != GGML_TYPE_F32 || !g->buffer || !ggml_is_contiguous(g)) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = safe_buft(g);
+        if (!buft) {
+            continue;
+        }
+        std::vector<float> f32;
+        if (!read_as_f32(g, f32)) {
+            continue;
+        }
+        bool ok = true;
+        std::vector<ggml_fp16_t> f16(f32.size());
+        for (size_t i = 0; i < f32.size(); ++i) {
+            if (!std::isfinite(f32[i]) || std::fabs(f32[i]) > 65504.0f) {
+                ok = false;
+                break;
+            }
+            f16[i] = ggml_fp32_to_fp16(f32[i]);
+        }
+        if (!ok) {
+            continue;
+        }
+        pending_tensor pt;
+        pt.slot   = &g;
+        pt.type   = GGML_TYPE_F16;
+        pt.ne[0]  = g->ne[0];
+        pt.ne[1]  = g->ne[1];
+        pt.n_dims = 2;
+        pt.name   = std::string(g->name) + ".f16";
+        pt.bytes.resize(f16.size() * sizeof(ggml_fp16_t));
+        std::memcpy(pt.bytes.data(), f16.data(), pt.bytes.size());
+        by_buft[buft].push_back(std::move(pt));
+        ++n_gate_f16;
+    }
+
+    // 2. Promote the tiny [4, 1, 8192] PLE 1D conv kernel to F32 so Vulkan fuses dilated conv+SiLU
+    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+        ggml_tensor *& w = layers[il].ple_conv1d;
+        if (!w || w->type == GGML_TYPE_F32 || !w->buffer || !ggml_is_contiguous(w)) {
+            continue;
+        }
+        ggml_backend_buffer_type_t buft = safe_buft(w);
+        if (!buft) {
+            continue;
+        }
+        std::vector<float> f32;
+        if (!read_as_f32(w, f32)) {
+            continue;
+        }
+        pending_tensor pt;
+        pt.slot   = &w;
+        pt.type   = GGML_TYPE_F32;
+        pt.ne[0]  = w->ne[0];
+        pt.ne[1]  = w->ne[1];
+        pt.ne[2]  = w->ne[2];
+        pt.n_dims = 3;
+        pt.name   = std::string(w->name) + ".f32";
+        pt.bytes.resize(f32.size() * sizeof(float));
+        std::memcpy(pt.bytes.data(), f32.data(), pt.bytes.size());
+        by_buft[buft].push_back(std::move(pt));
+        ++n_ple_f32;
+    }
+
+    // 3. Pre-scale all hc_*_norm gammas by 1/hc (exact exponent shift for hc=4) so build_hc_mix skips 80+ SCALE ops
+    const int64_t hc = hparams.dsv4_hc_mult;
+    std::vector<ggml_tensor **> hc_norm_slots;
+    if (hc > 1) {
+        if (hc_head_norm) {
+            hc_norm_slots.push_back(&hc_head_norm);
+        }
+        for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+            if (layers[il].hc_attn_norm) {
+                hc_norm_slots.push_back(&layers[il].hc_attn_norm);
+            }
+            if (layers[il].hc_ffn_norm) {
+                hc_norm_slots.push_back(&layers[il].hc_ffn_norm);
+            }
+            if (layers[il].nextn.hc_head_norm) {
+                hc_norm_slots.push_back(&layers[il].nextn.hc_head_norm);
+            }
+        }
+    }
+
+    bool can_prescale_hc = !hc_norm_slots.empty();
+    std::vector<std::pair<ggml_backend_buffer_type_t, pending_tensor>> hc_pending;
+    if (can_prescale_hc) {
+        const float inv_hc = 1.0f / (float) hc;
+        hc_pending.reserve(hc_norm_slots.size());
+        for (ggml_tensor ** slot : hc_norm_slots) {
+            ggml_tensor * t = *slot;
+            ggml_backend_buffer_type_t buft = safe_buft(t);
+            std::vector<float> f32;
+            if (!buft || t->type != GGML_TYPE_F32 || !read_as_f32(t, f32)) {
+                can_prescale_hc = false;
+                break;
+            }
+            for (float & v : f32) {
+                v *= inv_hc;
+            }
+            pending_tensor pt;
+            pt.slot   = slot;
+            pt.type   = GGML_TYPE_F32;
+            pt.ne[0]  = t->ne[0];
+            pt.ne[1]  = t->ne[1];
+            pt.n_dims = 2;
+            pt.name   = std::string(t->name) + ".scaled";
+            pt.bytes.resize(f32.size() * sizeof(float));
+            std::memcpy(pt.bytes.data(), f32.data(), pt.bytes.size());
+            hc_pending.emplace_back(buft, std::move(pt));
+        }
+        if (can_prescale_hc) {
+            for (auto & [buft, pt] : hc_pending) {
+                by_buft[buft].push_back(std::move(pt));
+            }
+        }
+    }
+
+    if (by_buft.empty()) {
+        return;
+    }
+
+    std::vector<std::pair<ggml_context *, ggml_backend_buffer_t>> allocated;
+    size_t total_bytes = 0;
+    auto cleanup_alloc = [&]() {
+        for (auto & [ctx, buf] : allocated) {
+            if (buf) {
+                ggml_backend_buffer_free(buf);
+            }
+            if (ctx) {
+                ggml_free(ctx);
+            }
+        }
+    };
+
+    for (auto & [buft, items] : by_buft) {
+        ggml_init_params init_p = {
+            /*.mem_size   =*/ (items.size() + 1) * ggml_tensor_overhead(),
+            /*.mem_buffer =*/ NULL,
+            /*.no_alloc   =*/ true,
+        };
+        ggml_context * ctx = ggml_init(init_p);
+        if (!ctx) {
+            cleanup_alloc();
+            return;
+        }
+        for (auto & item : items) {
+            item.created = item.n_dims == 3
+                ? ggml_new_tensor_3d(ctx, item.type, item.ne[0], item.ne[1], item.ne[2])
+                : ggml_new_tensor_2d(ctx, item.type, item.ne[0], item.ne[1]);
+            ggml_set_name(item.created, item.name.c_str());
+        }
+        ggml_backend_buffer_t buf = ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft);
+        if (!buf) {
+            ggml_free(ctx);
+            cleanup_alloc();
+            return;
+        }
+        ggml_backend_buffer_set_usage(buf, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+        for (auto & item : items) {
+            ggml_backend_tensor_set(item.created, item.bytes.data(), 0, item.bytes.size());
+            total_bytes += item.bytes.size();
+        }
+        allocated.emplace_back(ctx, buf);
+    }
+
+    for (auto & [ctx, buf] : allocated) {
+        add_aux_buffer(ctx, buf);
+    }
+    for (auto & [_, items] : by_buft) {
+        for (auto & item : items) {
+            *item.slot = item.created;
+        }
+    }
+    hc_norm_prescaled = can_prescale_hc;
+
+    LLAMA_LOG_INFO("%s: qwen4exp auto-folded (%zu router -> F16, %zu hc_norm /%" PRId64 ", %zu ple_conv -> F32, %.2f MiB aux)\n",
+            __func__, n_gate_f16, can_prescale_hc ? hc_norm_slots.size() : (size_t) 0, hc, n_ple_f32,
+            total_bytes / (1024.0 * 1024.0));
+}
+
 std::unique_ptr<llm_graph_context> llama_model_qwen4exp::build_arch_graph(const llm_graph_params & params) const {
     if (params.gtype == LLM_GRAPH_TYPE_DECODER_MTP) {
         return std::make_unique<graph_mtp>(params);
@@ -371,6 +617,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
     const int64_t hc     = hparams.dsv4_hc_mult;
     const int64_t hc_dim = hc * n_embd;
     const int64_t nt     = x->ne[2];
+    const bool prescaled = static_cast<const llama_model_qwen4exp &>(model).hc_norm_prescaled;
 
     // grouped RMSNorm: reduce over one stream, then scale all streams with the [n_embd, hc] gamma
     // the converter folded each gamma to (1 + w)
@@ -384,13 +631,18 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // one matmul for both: the hc_down rows, then the hc_inject rows
         const int64_t n_lo = w_down_inject->ne[1] - hc;
         ggml_tensor * lo_inject = build_lora_mm(w_down_inject, xn);
-        // scale the combined rows before the split; both lo and inject use 1/hc
-        lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        // scale the combined rows before the split; both lo and inject use 1/hc (folded into w_norm when prescaled)
+        if (!prescaled) {
+            lo_inject = ggml_scale(ctx0, lo_inject, 1.0f / (float) hc);
+        }
         lo     = ggml_view_2d(ctx0, lo_inject, n_lo, nt, lo_inject->nb[1], 0);
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
-        lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
+        lo = build_lora_mm(w_down, xn);
+        if (!prescaled) {
+            lo = ggml_scale(ctx0, lo, 1.0f / (float) hc);
+        }
     }
     lo = ggml_silu(ctx0, lo);
     ggml_tensor * gate = build_lora_mm(w_up, lo);
@@ -401,7 +653,7 @@ llama_model_qwen4exp::graph::build_hc_mix(
         // sigmoid gate and mean over the streams in one op
         mixed = ggml_dsv4_hc_pre_gated(ctx0,
                 ggml_reshape_3d(ctx0, xn,   n_embd, hc, nt),
-                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), 1.0f / (float) hc);
+                ggml_reshape_3d(ctx0, gate, n_embd, hc, nt), prescaled ? 1.0f : (1.0f / (float) hc));
         res->add_fused_node({LLM_FUSED_OP_DSV4_HC_PRE, mixed, il});
     } else {
         ggml_tensor * gated = ggml_mul(ctx0, xn, ggml_sigmoid(ctx0, gate));
@@ -417,12 +669,17 @@ llama_model_qwen4exp::graph::build_hc_mix(
                     ggml_row_size(gated->type, n_embd) * c);
             mixed = ggml_add(ctx0, mixed, s);
         }
-        mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
+        if (!prescaled) {
+            mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
+        }
     }
     cb(mixed, "hc_mixed", il);
 
     if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+        inject = build_lora_mm(w_inject, xn);
+        if (!prescaled) {
+            inject = ggml_scale(ctx0, inject, 1.0f / (float) hc);
+        }
         cb(inject, "hc_inject", il);
     }
 

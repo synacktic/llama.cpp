@@ -21,6 +21,7 @@ layout(push_constant) uniform PushConstants {
     uint nb11;
     uint dst_nb0; uint dst_nb1; uint dst_nb2;
     uint nc; uint ncs; uint nr; uint n_t; uint n_s;
+    uint dil;
 };
 
 void main() {
@@ -39,12 +40,12 @@ void main() {
 
     if (nc == 4) {
         sum = dot(
-            vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
+            vec4(src0[src0_base], src0[src0_base + dil], src0[src0_base + 2u * dil], src0[src0_base + 3u * dil]),
             vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])
         );
     } else {
         [[unroll]] for (uint i0 = 0; i0 < nc; i0++) {
-            sum += src0[src0_base + i0] * src1[src1_base + i0];
+            sum += src0[src0_base + i0 * dil] * src1[src1_base + i0];
         }
     }
 

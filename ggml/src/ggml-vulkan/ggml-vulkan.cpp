@@ -8806,14 +8806,8 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     const bool  gated = ggml_get_op_params_i32(dst, 1) != 0;
     const bool  affine = cgraph != nullptr && affine_node_idx >= 0;
 
-    vk_pipeline pipeline = affine ? ctx->device->pipeline_dsv4_hc_pre_affine_f32 :
-                           (gated ? ctx->device->pipeline_dsv4_hc_pre_gated_f32 : ctx->device->pipeline_dsv4_hc_pre_f32);
-    GGML_ASSERT(pipeline != nullptr);
-
     const uint32_t n_embd   = (uint32_t)x->ne[0];
     const uint32_t n_tokens = (uint32_t)x->ne[2];
-
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const ggml_tensor * w_src = weights;
     const ggml_tensor * s_src = nullptr;
@@ -8854,6 +8848,12 @@ void ggml_vk_dsv4_hc_pre(ggml_backend_vk_context * ctx, vk_context& subctx, cons
     };
     init_pushconst_tensor_offsets(ctx, pc, x, w_src, nullptr, nullptr, dst);
 
+    vk_pipeline pipeline = affine ? ctx->device->pipeline_dsv4_hc_pre_affine_f32 :
+                           (gated ? ctx->device->pipeline_dsv4_hc_pre_gated_f32 : ctx->device->pipeline_dsv4_hc_pre_f32);
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
     if (affine) {
         const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, s_src, true);
         const vk_subbuffer b_buf = ggml_vk_tensor_subbuffer(ctx, b_src, true);
@@ -8867,20 +8867,17 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
     VK_LOG_DEBUG("ggml_vk_dsv4_hc_post(" << x << ", " << residual << ", " << post << ", " << comb << ", " << dst << ")");
 
     const bool affine = cgraph != nullptr && affine_node_idx >= 0;
-    vk_pipeline pipeline = affine ? (comb ? ctx->device->pipeline_dsv4_hc_post_affine_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_affine_f32) :
-                                    (comb ? ctx->device->pipeline_dsv4_hc_post_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_f32);
-    GGML_ASSERT(pipeline != nullptr);
 
     const uint32_t n_embd   = (uint32_t)x->ne[0];
     const uint32_t n_tokens = (uint32_t)x->ne[1];
-
-    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     const vk_subbuffer x_buf = ggml_vk_tensor_subbuffer(ctx, x,        true);
     const vk_subbuffer r_buf = ggml_vk_tensor_subbuffer(ctx, residual, true);
     const ggml_tensor * p_src = gate_scale_in ? gate_scale_in->src[0] : post;
     const ggml_tensor * s_src = nullptr;
     const ggml_tensor * b_src = nullptr;
+    const float gate_scale_in_val = (gate_scale_in && gate_scale_in->op == GGML_OP_SCALE)
+        ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f;
     float gate_scale_out = gate_scale_in ? ggml_get_op_params_f32(post, 0) : 1.0f;
     float gate_bias_out  = 0.0f;
     if (affine) {
@@ -8909,7 +8906,7 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
         ggml_vk_nb_elem(dst,  0), ggml_vk_nb_elem(dst,  1), ggml_vk_nb_elem(dst,  2),
         0, 0, 0, 0, 0,
         gate_scale_in ? 1u : 0u,
-        gate_scale_in ? ggml_get_op_params_f32(gate_scale_in, 0) : 1.0f,
+        gate_scale_in_val,
         gate_scale_out,
         (affine && s_src->ne[0] > 1) ? ggml_vk_nb_elem(s_src, 0) : 0u,
         affine ? ggml_vk_nb_elem(b_src, 0) : 0u,
@@ -8918,6 +8915,12 @@ void ggml_vk_dsv4_hc_post(ggml_backend_vk_context * ctx, vk_context& subctx, con
         gate_bias_out,
     };
     init_pushconst_tensor_offsets(ctx, pc, x, residual, p_src, comb, dst);
+
+    vk_pipeline pipeline = affine ? (comb ? ctx->device->pipeline_dsv4_hc_post_affine_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_affine_f32) :
+                                    (comb ? ctx->device->pipeline_dsv4_hc_post_f32 : ctx->device->pipeline_dsv4_hc_post_nocomb_f32);
+    GGML_ASSERT(pipeline != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
 
     if (affine) {
         const vk_subbuffer s_buf = ggml_vk_tensor_subbuffer(ctx, s_src, true);
@@ -13652,7 +13655,41 @@ void ggml_vk_ssm_conv(ggml_backend_vk_context * ctx, vk_context& subctx, const s
         (uint32_t)src0->ne[1],
         (uint32_t)dst->ne[1],
         (uint32_t)dst->ne[2],
+        1u,
     });
+}
+
+static void ggml_vk_ple_conv_silu(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * im   = cgraph->nodes[node_idx];
+    const ggml_tensor * mm   = cgraph->nodes[node_idx + 2];
+    ggml_tensor *       dst  = cgraph->nodes[node_idx + 6];
+    const ggml_tensor * src0 = im->src[1]; // [hist + n_t, 1, nr * n_s] F32 contiguous
+    const ggml_tensor * w    = mm->src[0]; // [kern, 1, nr] F32 contiguous
+
+    const uint32_t dil  = (uint32_t)im->op_params[4];
+    const uint32_t nc   = (uint32_t)w->ne[0];
+    const uint32_t ncs  = (uint32_t)src0->ne[0];
+    const uint32_t nr   = (uint32_t)dst->ne[0];
+    const uint32_t n_t  = (uint32_t)dst->ne[1];
+    const uint32_t n_s  = (uint32_t)dst->ne[2];
+
+    vk_pipeline pipeline = ctx->device->pipeline_ssm_conv_silu_f32;
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const vk_subbuffer src0_buf = ggml_vk_tensor_subbuffer(ctx, src0);
+    const vk_subbuffer w_buf    = ggml_vk_tensor_subbuffer(ctx, w);
+    const vk_subbuffer dst_buf  = ggml_vk_tensor_subbuffer(ctx, dst);
+
+    const vk_op_ssm_conv_push_constants pc = {
+        ncs * (uint32_t)sizeof(float),
+        nr * ncs * (uint32_t)sizeof(float),
+        (uint32_t)w->nb[2],
+        (uint32_t)dst->nb[0], (uint32_t)dst->nb[1], (uint32_t)dst->nb[2],
+        nc, ncs, nr, n_t, n_s,
+        dil,
+    };
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { src0_buf, w_buf, src0_buf, dst_buf }, pc, { nr, n_t, n_s });
 }
 
 static void ggml_vk_op_f32_opt_step_adamw(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst, const vk_op_push_constants&& pc) {
@@ -15983,6 +16020,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ggml_vk_topk_moe(ctx, compute_ctx, cgraph, node_idx);
             break;
         }
+        if (ctx->fused_hc_post_gate) {
+            ggml_tensor * hc_post = cgraph->nodes[node_idx + ctx->num_additional_fused_ops];
+            ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
+            break;
+        }
         if (ctx->num_additional_fused_ops) {
             ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -16136,7 +16178,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_IM2COL:
-        ggml_vk_im2col(ctx, compute_ctx, src0, src1, node);
+        if (ctx->fused_ple_conv_silu) {
+            ggml_vk_ple_conv_silu(ctx, compute_ctx, cgraph, node_idx);
+        } else {
+            ggml_vk_im2col(ctx, compute_ctx, src0, src1, node);
+        }
 
         break;
     case GGML_OP_IM2COL_3D:
@@ -17123,6 +17169,77 @@ static bool ggml_vk_can_fuse_hc_post_gate(const struct ggml_cgraph * cgraph, int
            ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
            scale_in->src[0]->type == GGML_TYPE_F32 &&
            ggml_are_same_shape(scale_in->src[0], scale_out);
+}
+
+static bool ggml_vk_can_fuse_hc_post_gate3(const struct ggml_cgraph * cgraph, int node_idx) {
+    const ggml_tensor * sigmoid   = cgraph->nodes[node_idx];
+    const ggml_tensor * scale_out = cgraph->nodes[node_idx + 1];
+
+    return ggml_get_unary_op(sigmoid) == GGML_UNARY_OP_SIGMOID &&
+           ggml_get_op_params_f32(scale_out, 1) == 0.0f &&
+           sigmoid->src[0]->type == GGML_TYPE_F32 &&
+           ggml_are_same_shape(sigmoid->src[0], scale_out);
+}
+
+static bool ggml_vk_can_fuse_ple_conv_silu(const ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
+    if (!ctx->device->pipeline_ssm_conv_silu_f32) {
+        return false;
+    }
+    const ggml_tensor * im   = cgraph->nodes[node_idx];
+    const ggml_tensor * rs1  = cgraph->nodes[node_idx + 1];
+    const ggml_tensor * mm   = cgraph->nodes[node_idx + 2];
+    const ggml_tensor * perm = cgraph->nodes[node_idx + 3];
+    const ggml_tensor * cont = cgraph->nodes[node_idx + 4];
+    const ggml_tensor * rs2  = cgraph->nodes[node_idx + 5];
+    const ggml_tensor * silu = cgraph->nodes[node_idx + 6];
+
+    const int32_t s0 = im->op_params[0];
+    const int32_t p0 = im->op_params[2];
+    const int32_t d0 = im->op_params[4];
+    const bool is_2D = im->op_params[6] == 1;
+    if (is_2D || s0 != 1 || p0 != 0 || d0 < 1 || im->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const ggml_tensor * src0 = im->src[1];
+    const ggml_tensor * w    = mm->src[0];
+    if (!src0 || !w || src0->type != GGML_TYPE_F32 || w->type != GGML_TYPE_F32 || silu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (!ggml_is_contiguous(src0) || !ggml_is_contiguous(w) || !ggml_is_contiguous(cont) || !ggml_is_contiguous(silu)) {
+        return false;
+    }
+    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+        return false;
+    }
+    const int64_t kern = w->ne[0];
+    const int64_t nr   = w->ne[2];
+    const int64_t n_t  = rs1->ne[1];
+    const int64_t n_s  = rs1->ne[3];
+    if (kern <= 0 || nr <= 0 || n_t <= 0 || n_s <= 0) {
+        return false;
+    }
+    if (src0->ne[1] != 1 || src0->ne[3] != 1 || src0->ne[2] != nr * n_s ||
+        src0->ne[0] != (kern - 1) * d0 + n_t) {
+        return false;
+    }
+    if (w->ne[1] != 1 || w->ne[3] != 1 || im->src[0]->ne[0] != kern || im->src[0]->ne[1] != 1) {
+        return false;
+    }
+    if (rs1->ne[0] != kern || rs1->ne[2] != nr) {
+        return false;
+    }
+    if (perm->ne[0] != nr || perm->ne[1] != n_t || perm->ne[2] != 1 || perm->ne[3] != n_s ||
+        perm->nb[0] != mm->nb[2] || perm->nb[1] != mm->nb[1] || perm->nb[3] != mm->nb[3]) {
+        return false;
+    }
+    if (rs2->ne[0] != nr || rs2->ne[1] != n_t || rs2->ne[2] != n_s || rs2->ne[3] != 1 ||
+        !ggml_are_same_shape(rs2, silu)) {
+        return false;
+    }
+    if (get_misalign_bytes(ctx, src0) != 0 || get_misalign_bytes(ctx, w) != 0 || get_misalign_bytes(ctx, silu) != 0) {
+        return false;
+    }
+    return true;
 }
 
 static bool ggml_vk_check_hc_affine_chain(const struct ggml_cgraph * cgraph, int node_idx, int64_t expected_nt, const ggml_tensor * expected_scale_out) {
@@ -19220,6 +19337,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_moe_scale = false;
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
+        ctx->fused_ple_conv_silu = false;
         ctx->fused_hc_pre_affine = false;
         ctx->fused_hc_post_affine = false;
         ctx->fused_rms_norm_mul_mat_f32 = false;
@@ -19397,6 +19515,20 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->num_additional_fused_ops = hc_post_gate_pattern.size() - 1;
                 ctx->fused_hc_post_gate = true;
                 fusion_string = "HC_POST_GATE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, hc_post_gate3_pattern, { i + 2 }) &&
+                       ggml_check_edges(cgraph, i, hc_post_gate3_edges) &&
+                       ggml_vk_can_fuse_hc_post_gate3(cgraph, i)) {
+                ctx->num_additional_fused_ops = hc_post_gate3_pattern.size() - 1;
+                ctx->fused_hc_post_gate = true;
+                fusion_string = "HC_POST_GATE";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+            } else if (ggml_can_fuse_subgraph(cgraph, i, ple_conv_silu_pattern, { i + 6 }) &&
+                       ggml_check_edges(cgraph, i, ple_conv_silu_edges) &&
+                       ggml_vk_can_fuse_ple_conv_silu(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = ple_conv_silu_pattern.size() - 1;
+                ctx->fused_ple_conv_silu = true;
+                fusion_string = "PLE_CONV_SILU";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
             } else if (ggml_vk_can_fuse_hc_pre_affine(ctx, cgraph, i)) {
                 ctx->num_additional_fused_ops = hc_pre_affine_pattern.size() - 1;
@@ -19623,6 +19755,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_moe_scale = false;
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
+        ctx->fused_ple_conv_silu = false;
         ctx->fused_hc_pre_affine = false;
         ctx->fused_hc_post_affine = false;
         ctx->fused_rms_norm_mul_mat_f32 = false;
@@ -19930,6 +20063,16 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         if (match_pattern(hc_post_gate_pattern, first_unused)) {
             add_pattern_alloc_deps(hc_post_gate_pattern, first_unused + (int) hc_post_gate_pattern.size() - 1);
             keep_pattern(hc_post_gate_pattern);
+            continue;
+        }
+        if (match_pattern(hc_post_gate3_pattern, first_unused)) {
+            add_pattern_alloc_deps(hc_post_gate3_pattern, first_unused + (int) hc_post_gate3_pattern.size() - 1);
+            keep_pattern(hc_post_gate3_pattern);
+            continue;
+        }
+        if (match_pattern(ple_conv_silu_pattern, first_unused)) {
+            add_pattern_alloc_deps(ple_conv_silu_pattern, first_unused + (int) ple_conv_silu_pattern.size() - 1);
+            keep_pattern(ple_conv_silu_pattern);
             continue;
         }
         auto const &match_mm_swiglu = [&](int start) -> int {
@@ -20555,7 +20698,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 match_pattern(rms_norm_mul_rope_view_set_rows_pattern, j) ||
                 match_pattern(rms_norm_view_set_rows_pattern, j) ||
                 match_pattern(rope_view_set_rows_pattern, j) ||
-                match_pattern(hc_post_gate_pattern, j)) {
+                match_pattern(hc_post_gate_pattern, j) ||
+                match_pattern(hc_post_gate3_pattern, j) ||
+                match_pattern(ple_conv_silu_pattern, j)) {
                 continue;
             }
             bool ok = true;
