@@ -1277,6 +1277,8 @@ typedef std::vector<vk_submission> vk_sequence;
 
 #define MAT_VEC_FUSION_FLAGS_SWIGLU_CLAMP 0x10
 
+#define MAT_VEC_FUSION_FLAGS_SILU_B 0x20
+
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
 
@@ -1500,6 +1502,7 @@ struct ggml_backend_vk_context {
     bool fused_multi_add_rms_norm_mul {};
     bool fused_multi_add_rms_write_add {};
     bool fused_rms_norm_mul_silu_mul {};
+    bool fused_silu_mul_mat {};
     bool fused_add_softplus_mul {};
     bool fused_depth_mix_norm_mul {};
     bool fused_norm_fwht {};

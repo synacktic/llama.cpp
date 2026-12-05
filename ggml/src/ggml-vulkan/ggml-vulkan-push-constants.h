@@ -1000,6 +1000,7 @@ struct vk_op_rms_norm_mul_silu_mul_push_constants {
     uint32_t w_ne1, w_ne2, w_nb1, w_nb2;
     uint32_t a_off, w_off, z_off, d_off;
     float eps;
+    uint32_t use_sigmoid;
 };
 
 struct vk_op_add_softplus_mul_push_constants {

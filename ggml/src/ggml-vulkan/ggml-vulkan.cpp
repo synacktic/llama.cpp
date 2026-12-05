@@ -7899,8 +7899,13 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     const bool is_coopmat = ctx->device->coopmat_support || ctx->device->coopmat2;
     const bool can_quantize_y = (ctx->device->integer_dot_product || ctx->device->coopmat_int_support) &&
                                 src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && (ne11 * ne10) % 4 == 0 && ggml_vk_src1_prec_allows_q8(dst);
-    // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps
-    const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32;
+    // coopmat shaders are fast enough that memory bandwidth reduction from f16 activations helps,
+    // except for small-M, large-K projections on Intel Xe2/Xe3 (e.g. Qwen4 HC down_inject m=260, k=8192)
+    // where staging F32->F16 costs more DRAM traffic (read 64MB + write 32MB) than reading F32 directly.
+    const bool skip_f16_b_small_m = ctx->device->vendor_id == VK_VENDOR_ID_INTEL &&
+                                    ctx->device->architecture == INTEL_XE2 &&
+                                    ne01 <= 512 && ne10 >= 4096;
+    const bool prefer_f16_b = is_coopmat && ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && !skip_f16_b_small_m;
 
     const ggml_type y_kernel_type = ggml_vk_mul_mat_b_type(ctx, src0->type, src1, f16_type,
                                         ggml_prec_get_acc(dst), false, can_quantize_y, prefer_f16_b);
@@ -8181,6 +8186,15 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         return false;
     }
 
+    // On Intel Xe2/Xe3, Q8_0 MMVQ uses K_PER_ITER=32 (col_stride=512), leaving half of SIMD16 idle
+    // at k=256 and adding quantize_q8_1 + barrier overhead on short K and small-M large-K even for n <= 4.
+    if (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == vk_device_architecture::INTEL_XE2 &&
+        src0_type == GGML_TYPE_Q8_0 && n <= 4) {
+        if (k <= 512 || (m <= 512 && k >= 4096)) {
+            return false;
+        }
+    }
+
     // MMVQ is generally good for batches
     if (n > 1) {
         return true;
@@ -8239,10 +8253,6 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         if (k < 2048) {
             return false;
         }
-        // Small-M, large-K Q8_0 projections (e.g. Qwen4 HC m=260, k=8192): skip Q8_1 quantization + barrier overhead
-        if (device->architecture == vk_device_architecture::INTEL_XE2 && src0_type == GGML_TYPE_Q8_0 && m <= 512 && k >= 4096) {
-            return false;
-        }
 
         switch (src0_type) {
         // From tests on A770 Linux, may need more tuning
@@ -8275,6 +8285,12 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         src0 = dst->src[0];
         src1 = dst->src[1];
         src0_up = glu->src[1]->src[0];
+    } else if (ctx->fused_silu_mul_mat) {
+        GGML_ASSERT(!swap_inputs);
+        const ggml_tensor * unary = cgraph->nodes[node_idx];
+        dst = cgraph->nodes[node_idx + 1];
+        src0 = dst->src[0];
+        src1 = unary->src[0];
     }
 
     VK_LOG_DEBUG("ggml_vk_mul_mat_vec_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
@@ -8309,11 +8325,14 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     // BF16 src1 has no mul_mat_vec B-type; widen to F32
     const bool widen_bf16 = src1->type == GGML_TYPE_BF16;
-    const bool y_non_contig = !ggml_vk_dim01_contiguous(src1) || widen_bf16;
+    const bool y_strided_vec4 = ctx->fused_silu_mul_mat && src1->type == GGML_TYPE_F32 &&
+                                src1->nb[0] == sizeof(float) && (src1->nb[1] % 16) == 0 &&
+                                src1->ne[2] == 1 && src1->ne[3] == 1;
+    const bool y_non_contig = y_strided_vec4 ? false : (!ggml_vk_dim01_contiguous(src1) || widen_bf16);
 
     const ggml_type y_kernel_type = widen_bf16 ? GGML_TYPE_F32 : src1->type;
     const bool f16_f32_kernel = y_kernel_type == GGML_TYPE_F32;
-    bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    bool quantize_y = !ctx->fused_silu_mul_mat && ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -8485,6 +8504,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             fusion_flags |= MAT_VEC_FUSION_FLAGS_SWIGLU_CLAMP;
             swiglu_limit = ((const float *)glu->op_params)[3];
         }
+    } else if (ctx->fused_silu_mul_mat) {
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_SILU_B;
     } else {
         if (ctx->num_additional_fused_ops > 0) {
             const ggml_tensor * add = cgraph->nodes[node_idx + 1];
@@ -8505,12 +8526,13 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
 
     ggml_pipeline_request_descriptor_sets(ctx, dmmv, CEIL_DIV(ne12 * ne13, ctx->device->properties.limits.maxComputeWorkGroupCount[1]));
 
+    const uint32_t stride_b = y_strided_vec4 ? (uint32_t)(src1->nb[1] / sizeof(float)) : (uint32_t)ne10;
     uint32_t base_work_group_y = 0;
     while (base_work_group_y < ne12 * ne13) {
 
         uint32_t groups_y = std::min((uint32_t)(ne12 * ne13) - base_work_group_y, ctx->device->properties.limits.maxComputeWorkGroupCount[1]);
         const vk_mat_vec_push_constants pc = {
-            (uint32_t)ne00, (uint32_t)ne10, (uint32_t)ne10, (uint32_t)ne01,
+            (uint32_t)ne00, (uint32_t)ne10, stride_b, (uint32_t)ne01,
             stride_batch_x, stride_batch_y, stride_batch_d,
             fusion_flags, base_work_group_y,
             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3, swiglu_limit,
@@ -13194,6 +13216,7 @@ static void ggml_vk_rms_norm_mul_silu_mul(ggml_backend_vk_context * ctx, vk_cont
         (uint32_t) (get_misalign_bytes(ctx, z) >> 4),
         (uint32_t) (get_misalign_bytes(ctx, out_mul) >> 4),
         ggml_get_op_params_f32(rms, 0),
+        (uint32_t) (ggml_get_unary_op(silu) == GGML_UNARY_OP_SIGMOID ? 1u : 0u),
     };
 
     const uint32_t nr_rows = (uint32_t) ggml_nrows(x);
@@ -16232,6 +16255,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
             ggml_vk_dsv4_hc_post(ctx, compute_ctx, hc_post->src[0], hc_post->src[1], hc_post->src[2], hc_post->src[3], hc_post, node);
             break;
         }
+        if (ctx->fused_silu_mul_mat) {
+            ggml_vk_mul_mat_vec_q_f16(ctx, compute_ctx, cgraph, node_idx);
+            break;
+        }
         if (ctx->num_additional_fused_ops) {
             ggml_vk_unary_mul(ctx, compute_ctx, cgraph, node_idx);
             break;
@@ -19142,9 +19169,11 @@ static bool ggml_vk_can_fuse_rms_norm_mul_silu_mul(
         return false;
     }
 
-    static const std::initializer_list<ggml_op> pat5 = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
-    static const std::initializer_list<ggml_op> pat4 = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY, GGML_OP_MUL };
-    if (ggml_can_fuse_subgraph(cgraph, node_idx, pat5, { node_idx + 4 })) {
+    static const std::initializer_list<ggml_op> pat5      = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_RESHAPE, GGML_OP_UNARY, GGML_OP_MUL };
+    static const std::initializer_list<ggml_op> pat5_view = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_VIEW,    GGML_OP_UNARY, GGML_OP_MUL };
+    static const std::initializer_list<ggml_op> pat4      = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_UNARY,   GGML_OP_MUL };
+    if (ggml_can_fuse_subgraph(cgraph, node_idx, pat5, { node_idx + 4 }) ||
+        ggml_can_fuse_subgraph(cgraph, node_idx, pat5_view, { node_idx + 4 })) {
         has_reshape = true;
     } else if (ggml_can_fuse_subgraph(cgraph, node_idx, pat4, { node_idx + 3 })) {
         has_reshape = false;
@@ -19163,7 +19192,8 @@ static bool ggml_vk_can_fuse_rms_norm_mul_silu_mul(
     if (has_reshape && silu->src[0] != cgraph->nodes[node_idx + 2]) {
         return false;
     }
-    if (ggml_get_unary_op(silu) != GGML_UNARY_OP_SILU) {
+    const ggml_unary_op uop = ggml_get_unary_op(silu);
+    if (uop != GGML_UNARY_OP_SILU && uop != GGML_UNARY_OP_SIGMOID) {
         return false;
     }
     if (!((out_mul->src[0] == norm_mul && out_mul->src[1] == silu) ||
@@ -19204,6 +19234,39 @@ static bool ggml_vk_can_fuse_rms_norm_mul_silu_mul(
         return false;
     }
     return true;
+}
+
+static bool ggml_vk_can_fuse_silu_mul_mat(
+        ggml_backend_vk_context * ctx,
+        const struct ggml_cgraph * cgraph,
+        int node_idx) {
+    if (!ggml_can_fuse_subgraph(cgraph, node_idx, { GGML_OP_UNARY, GGML_OP_MUL_MAT }, { node_idx + 1 })) {
+        return false;
+    }
+    const ggml_tensor * unary = cgraph->nodes[node_idx];
+    const ggml_tensor * mm    = cgraph->nodes[node_idx + 1];
+    if (ggml_get_unary_op(unary) != GGML_UNARY_OP_SILU || mm->src[1] != unary) {
+        return false;
+    }
+    const ggml_tensor * w = mm->src[0];
+    const ggml_tensor * x = unary->src[0];
+    if (!w || !x || w->type != GGML_TYPE_Q8_0 || x->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32) {
+        return false;
+    }
+    const int64_t max_cols = std::min<int64_t>(4, ggml_vk_mul_mat_vec_max_cols(ctx->device));
+    if (x->ne[1] < 1 || x->ne[1] > max_cols || x->ne[2] != 1 || x->ne[3] != 1 ||
+        w->ne[2] != 1 || w->ne[3] != 1 || x->ne[0] > 512 || (x->ne[0] & 7) != 0) {
+        return false;
+    }
+    if (!ggml_vk_dim01_contiguous(w) || !ggml_is_contiguous(mm) ||
+        x->nb[0] != sizeof(float) || (x->nb[1] % 16) != 0 ||
+        get_misalign_bytes(ctx, w) != 0 || get_misalign_bytes(ctx, x) != 0 || get_misalign_bytes(ctx, mm) != 0) {
+        return false;
+    }
+    if (ggml_nbytes(w) > ctx->device->properties.limits.maxStorageBufferRange) {
+        return false;
+    }
+    return ggml_vk_get_dequantize_mul_mat_vec(ctx, w->type, GGML_TYPE_F32, (uint32_t) x->ne[1], (uint32_t) mm->ne[0], (uint32_t) w->ne[0]) != nullptr;
 }
 
 static bool ggml_vk_can_fuse_add_softplus_mul(
@@ -19691,6 +19754,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_multi_add_rms_norm_mul = false;
         ctx->fused_multi_add_rms_write_add = false;
         ctx->fused_rms_norm_mul_silu_mul = false;
+        ctx->fused_silu_mul_mat = false;
         ctx->fused_add_softplus_mul = false;
         ctx->fused_depth_mix_norm_mul = false;
         ctx->fused_norm_fwht = false;
@@ -19907,8 +19971,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             } else if (ggml_vk_can_fuse_rms_norm_mul_silu_mul(ctx, cgraph, i, rms_silu_has_reshape)) {
                 ctx->num_additional_fused_ops = rms_silu_has_reshape ? 4 : 3;
                 ctx->fused_rms_norm_mul_silu_mul = true;
-                fusion_string = "RMS_NORM_MUL_SILU_MUL";
+                const ggml_tensor * uop_t = cgraph->nodes[i + (rms_silu_has_reshape ? 3 : 2)];
+                fusion_string = ggml_get_unary_op(uop_t) == GGML_UNARY_OP_SIGMOID ? "RMS_NORM_MUL_SIGMOID_MUL" : "RMS_NORM_MUL_SILU_MUL";
                 std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, true);
+            } else if (ggml_vk_can_fuse_silu_mul_mat(ctx, cgraph, i)) {
+                ctx->num_additional_fused_ops = 1;
+                ctx->fused_silu_mul_mat = true;
+                fusion_string = "SILU_MUL_MAT";
+                op_srcs_fused_elementwise[0] = false;
+                op_srcs_fused_elementwise[1] = false;
             } else if (ggml_vk_can_fuse(ctx, cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL })) {
                 ctx->num_additional_fused_ops = 1;
                 ctx->fused_rms_norm_mode = RMS_NORM_MUL;
@@ -20121,6 +20192,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_multi_add_rms_norm_mul = false;
                 ctx->fused_multi_add_rms_write_add = false;
                 ctx->fused_rms_norm_mul_silu_mul = false;
+                ctx->fused_silu_mul_mat = false;
                 ctx->fused_add_softplus_mul = false;
                 ctx->fused_depth_mix_norm_mul = false;
                 ctx->fused_norm_fwht = false;
@@ -20699,8 +20771,9 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 return 0;
             }
             if (start + 4 < graph->n_nodes && !used[start + 2] && !used[start + 3] && !used[start + 4] &&
-                graph->nodes[start + 2]->op == GGML_OP_RESHAPE &&
-                graph->nodes[start + 3]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[start + 3]) == GGML_UNARY_OP_SILU &&
+                (graph->nodes[start + 2]->op == GGML_OP_RESHAPE || graph->nodes[start + 2]->op == GGML_OP_VIEW) &&
+                graph->nodes[start + 3]->op == GGML_OP_UNARY &&
+                (ggml_get_unary_op(graph->nodes[start + 3]) == GGML_UNARY_OP_SILU || ggml_get_unary_op(graph->nodes[start + 3]) == GGML_UNARY_OP_SIGMOID) &&
                 graph->nodes[start + 3]->src[0] == graph->nodes[start + 2] &&
                 graph->nodes[start + 4]->op == GGML_OP_MUL &&
                 ((graph->nodes[start + 4]->src[0] == nm && graph->nodes[start + 4]->src[1] == graph->nodes[start + 3]) ||
@@ -20708,7 +20781,8 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 return 5;
             }
             if (!used[start + 2] && !used[start + 3] &&
-                graph->nodes[start + 2]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[start + 2]) == GGML_UNARY_OP_SILU &&
+                graph->nodes[start + 2]->op == GGML_OP_UNARY &&
+                (ggml_get_unary_op(graph->nodes[start + 2]) == GGML_UNARY_OP_SILU || ggml_get_unary_op(graph->nodes[start + 2]) == GGML_UNARY_OP_SIGMOID) &&
                 graph->nodes[start + 3]->op == GGML_OP_MUL &&
                 ((graph->nodes[start + 3]->src[0] == nm && graph->nodes[start + 3]->src[1] == graph->nodes[start + 2]) ||
                  (graph->nodes[start + 3]->src[0] == graph->nodes[start + 2] && graph->nodes[start + 3]->src[1] == nm))) {
@@ -20752,6 +20826,14 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                 for (int k = 0; k < rms_silu; ++k) {
                     idxs.push_back(start + k);
                 }
+                return true;
+            }
+            if (start >= 0 && start + 1 < graph->n_nodes && !used[start] && !used[start + 1] &&
+                graph->nodes[start]->op == GGML_OP_UNARY && ggml_get_unary_op(graph->nodes[start]) == GGML_UNARY_OP_SILU &&
+                graph->nodes[start + 1]->op == GGML_OP_MUL_MAT && graph->nodes[start + 1]->src[1] == graph->nodes[start] &&
+                graph->nodes[start + 1]->src[0]->type == GGML_TYPE_Q8_0 &&
+                graph->nodes[start]->src[0]->ne[0] <= 512 && graph->nodes[start]->src[0]->ne[1] <= 4) {
+                idxs = { start, start + 1 };
                 return true;
             }
             int asm_len = match_add_softplus_mul(start);

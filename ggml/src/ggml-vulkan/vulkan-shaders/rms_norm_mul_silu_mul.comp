@@ -18,6 +18,7 @@ layout(push_constant) uniform parameter {
     uint w_ne1; uint w_ne2; uint w_nb1; uint w_nb2; // in vec4s
     uint a_off; uint w_off; uint z_off; uint d_off; // in vec4s
     float eps;
+    uint use_sigmoid;
 } p;
 
 layout(binding = 0, std430) readonly  buffer A4 { vec4 data_a4[]; };
@@ -54,7 +55,7 @@ void main() {
         const float ss = subgroupAdd(dot(x0, x0));
         const float scale = inversesqrt(ss / float(p.ne00) + p.eps);
         if (lane < n4) {
-            const vec4 sz0 = z0 / (vec4(1.0f) + exp(-z0));
+            const vec4 sz0 = (p.use_sigmoid != 0u ? vec4(1.0f) : z0) / (vec4(1.0f) + exp(-z0));
             data_d4[d4 + lane] = ((x0 * scale) * w0) * sz0;
         }
     } else {
@@ -68,11 +69,11 @@ void main() {
         const float ss = subgroupAdd(dot(x0, x0) + dot(x1, x1));
         const float scale = inversesqrt(ss / float(p.ne00) + p.eps);
         if (lane < n4) {
-            const vec4 sz0 = z0 / (vec4(1.0f) + exp(-z0));
+            const vec4 sz0 = (p.use_sigmoid != 0u ? vec4(1.0f) : z0) / (vec4(1.0f) + exp(-z0));
             data_d4[d4 + lane] = ((x0 * scale) * w0) * sz0;
         }
         if (l1 < n4) {
-            const vec4 sz1 = z1 / (vec4(1.0f) + exp(-z1));
+            const vec4 sz1 = (p.use_sigmoid != 0u ? vec4(1.0f) : z1) / (vec4(1.0f) + exp(-z1));
             data_d4[d4 + l1] = ((x1 * scale) * w1) * sz1;
         }
     }
