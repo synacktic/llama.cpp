@@ -35,6 +35,13 @@ This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and
 - **Fused MTP `sync+draft` (`common/speculative.cpp`)**: defers multi-token verify sync rows on pure-KV draft contexts (`COMMON_CONTEXT_SEQ_RM_TYPE_PART`) and merges them with the next `draft()` batch, saving `~1.24–1.45 ms/step` (`+1.4 tok/s`; opt-out via `LLAMA_MTP_NO_FUSE_SYNC=1`).
 - **Model-owned draft-only quantized MTP LM head (`LLAMA_MTP_HEAD_QUANT=q4_K|q3_K|q4_0|q2_K`)**: requantizes only the active `LLAMA_MTP_HEAD_ROWS` slice into an auxiliary buffer owned by `llama_model::add_aux_buffer()` (freed cleanly on unload; target `model.output` stays untouched). Combined with partial-vocab host logit copy (`-inf` tail fill instead of GPU `FILL+CONCAT`) and 2D `eh_proj` reshape, `LLAMA_MTP_HEAD_QUANT=q4_K` with `98304` rows and CPU sampling pushes built-in MTP decode from `38.57 → 40.82 tok/s` (`+5.8%`) while keeping high draft acceptance (`~0.83`).
 
+### 7. `RMS_NORM_MUL_SIGMOID_MUL`, `SILU_MUL_MAT`, `Q8_0` MMV A-Hoisting & Small-M Prefill F16-Staging Skip (`fa1b8cd05`)
+- **`RMS_NORM_MUL_SIGMOID_MUL`**: extends `rms_norm_mul_silu_mul.comp` with a `use_sigmoid` push constant and `GGML_OP_VIEW` matching to fuse all 30 GDN `RMS_NORM + MUL + VIEW + SIGMOID + MUL` chains into one zero-SLM subgroup dispatch (`+1.53 tok/s` `pp2`, `+0.65 tok/s` `tg128`, `-24.2 ms` `pp2048`).
+- **`SILU_MUL_MAT` & `mul_mat_vec.comp` A-load hoisting**: hoists quantized `A` loads/dequantization across `NUM_COLS <= 4` and fuses `SILU(B)` directly onto strided `F32` `B` (`MAT_VEC_FUSION_FLAGS_SILU_B`), eliminating 81 `SILU` dispatches + 81 barriers in HC blocks (`100.000%` token-identical to unfused `SILU + Q8_0_F32`).
+- **Intel Xe2/Xe3 `Q8_0` `n <= 4` MMVQ heuristic**: routes short-K (`k <= 512`, avoiding 50% idle SIMD16 lanes at `k=256` with `K_PER_ITER=32`) and small-M large-K (`m <= 512, k >= 4096`) `Q8_0` projections to exact-`F32` `mul_mat_vec`, pushing `pp2` to **`52.00 ± 0.34 tok/s`** (`+5.4%`) and `tg128` to **`29.76 tok/s`** (`+3.8%`) while cutting PPL delta vs exact CPU FP32 by **3.6×–4.1×**.
+- **Small-M / large-K prefill F16-staging skip**: skips `F32 → F16` B staging in `ggml_vk_mul_mat_q_f16` on Intel Xe2/Xe3 when `m <= 512 && k >= 4096`, cutting `hc_down_inject` (`m=260, k=8192`) from `141.6 ms → 84.9 ms` (`1.66×` faster) and lifting `pp2048 @ d=0` to **`1,313.06 tok/s`** and `pp2048 @ d=16384` to **`1,006.47 tok/s`** (`RMS Δp = 0.000%`).
+- **Zero-copy attention gate (`src/models/qwen4exp.cpp`)**: drops redundant `ggml_cont_2d` on the 3D strided attention `gate` view using strided `SIGMOID_MUL` fusion (`Same top p = 100.000%`, `RMS Δp = 0.000%`).
+
 ## Building From Source (Linux Host)
 
 Mesa 26.2+ (`vulkan-intel`) is required for Intel Panther Lake / Arc B390 ANV support.
@@ -58,7 +65,7 @@ Recommended public weights: `unsloth/Qwen4-35B-A3B-GGUF` (`UD-Q4_K_M` 2-shard sp
 LLAMA_MTP_HEAD_ROWS=98304 \
 LLAMA_MTP_HEAD_QUANT=q4_K \
 GGML_VK_COMPUTE_BARRIER_ONLY=1 \
-GGML_VK_MAX_NODES_PER_SUBMIT=500 \
+GGML_VK_MAX_NODES_PER_SUBMIT=1500 \
 GGML_VK_RM_IQ=2 \
 llama.cpp/build/bin/llama-server \
   -m models/Qwen4-35B-A3B-GGUF-85a51187/UD-Q4_K_M/Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf \
@@ -81,16 +88,17 @@ Measured on **Intel Arc B390** (Core Ultra X7 358H, Panther Lake / Xe3, 64 GB un
 
 ### 1. `llama-bench` Progression (Raw Decode & Prefill, `-fa 1 -ctk f16 -ctv f16 -b 4096 -ub 2048 -ot per_layer_token_embd=CPU`)
 
-| Test | Baseline (`342400a15`) | Commit 1 (`11ec973f0`) | Commit 2 (`b9aab5984`) | Commit 3 (`e84738e26`) | Commit 5 (`1e1749fc4`) | Total Speedup |
-|---|---:|---:|---:|---:|---:|---:|
-| `pp2048` (`d=0`) | `958.88` t/s | `1057.68` t/s | `1116` t/s | `1138.82` t/s | **`1136.98 ± 5.92` t/s** | **+18.6%** |
-| `tg128` (`d=0`) | `27.08` t/s | `28.00` t/s | — | `28.04` t/s | **`28.40 ± 0.05` t/s** | **+4.9%** |
-| `pp2048` (`d=16384`) | `324.56` t/s | `324.56` t/s | `830.91` t/s | `838.60` t/s | **`839.32` t/s** | **2.59×** |
-| `tg128` (`d=16384`) | `25.30` t/s | `25.30` t/s | `26.45` t/s | `26.95` t/s | **`27.22 ± 0.22` t/s** | **+7.6%** |
-| `pp2048` (`d=65536`) | — | `564.95` t/s | `660.68` t/s | — | **`835.84` t/s** | **+48.0%** (vs C1) |
-| `tg64` (`d=65536`) | — | — | — | `24.35` t/s | **`26.31` t/s** | **93% of `d=0`** |
-| `pp2048` (`d=184320`) | — | — | — | — | **`749.30` t/s** | **2.31× faster at 185K than baseline at 16K** |
-| `tg32` (`d=184320`) | — | — | — | — | **`22.53` t/s** | plain decode before MTP |
+| Test | Baseline (`342400a15`) | Commit 1 (`11ec973f0`) | Commit 2 (`b9aab5984`) | Commit 3 (`e84738e26`) | Commit 5 (`1e1749fc4`) | Commit 7 (`fa1b8cd05`) | Total Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `pp2048` (`d=0`) | `958.88` t/s | `1057.68` t/s | `1116` t/s | `1138.82` t/s | `1136.98` t/s | **`1313.06 ± 13.63` t/s** | **+36.9%** |
+| `tg128` (`d=0`) | `27.08` t/s | `28.00` t/s | — | `28.04` t/s | `28.40` t/s | **`29.76 ± 0.17` t/s** | **+9.9%** |
+| `pp2` (`d=0`) | — | — | — | — | — | **`52.00 ± 0.34` t/s** | `38.5 ms` verify |
+| `pp2048` (`d=16384`) | `324.56` t/s | `324.56` t/s | `830.91` t/s | `838.60` t/s | `839.32` t/s | **`1006.47 ± 6.72` t/s** | **3.10×** |
+| `tg128` (`d=16384`) | `25.30` t/s | `25.30` t/s | `26.45` t/s | `26.95` t/s | **`27.22 ± 0.22` t/s** | — | **+7.6%** |
+| `pp2048` (`d=65536`) | — | `564.95` t/s | `660.68` t/s | — | **`835.84` t/s** | — | **+48.0%** (vs C1) |
+| `tg64` (`d=65536`) | — | — | — | `24.35` t/s | **`26.31` t/s** | — | **93% of `d=0`** |
+| `pp2048` (`d=184320`) | — | — | — | — | **`749.30` t/s** | — | **2.31× faster at 185K than baseline at 16K** |
+| `tg32` (`d=184320`) | — | — | — | — | **`22.53` t/s** | — | plain decode before MTP |
 
 ### 2. Speculative Decoding (`llama-server`, 256K `f16` KV + BF16 mmproj, `temp=1.0 top_p=0.95 top_k=20 min_p=0.0`)
 
@@ -109,5 +117,6 @@ Measured on **Intel Arc B390** (Core Ultra X7 358H, Panther Lake / Xe3, 64 GB un
 - **Unit tests**: `11,795/11,795` `test-backend-ops -b Vulkan0 -o MUL,UNARY,RMS_NORM,LIGHTNING_INDEXER,TOP_K,FLASH_ATTN_EXT,MUL_MAT,MUL_MAT_ID,GET_ROWS,CPY,CONT,CONCAT,FILL` PASS with `GGML_VK_COMPUTE_BARRIER_ONLY=1`.
 - **Numerical parity (`LIGHTNING_INDEXER` XMX vs pure FP32)**: full-tensor check across all 50 8K Qwen4 calls (`100M+` elements) matched pure FP32 reference to `<= 6.2e-6` with `512/512` top-512 index overlap; against pure-FP32 ground-truth logits at 8K context, `lightning_indexer_xe.comp` achieved lower KLD (`0.0447`, `Same top p = 95.02%`) than upstream FP16-dot `lightning_indexer.comp` (`0.0482`, `Same top p = 94.75%`).
 - **Commit 5 & Commit 6 parity**: 8K KLD vs Commit 4 (`NO_LI_GATHER=1 NO_TKM_FA=1`) and with `GGML_VK_COMPUTE_BARRIER_ONLY=1` are bit-exact (`Same top p = 100.000%`, `RMS Δp = 0.000%`).
+- **Commit 7 parity (`fa1b8cd05`)**: `skip_f16_b_small_m` and zero-copy attention `gate` are bit-exact (`Same top p = 100.000%`, `RMS Δp = 0.000%`); against exact CPU FP32 reference (`-ngl 0`, 512 tok, `PPL = 1.8725`), Commit 7 reduces Vulkan ΔPPL by **3.6×** on prefill (`+0.0309 → +0.0086`, KLD `0.0266 → 0.0233`) and **4.1×** on `-ub 2` decode (`+0.1002 → +0.0244`, KLD `0.0444 → 0.0372`).
 - **57K Needle-in-a-Haystack (`57,166` tokens, built-in MTP `n=1` + `COMPUTE_BARRIER_ONLY=1`)**: exact recall (`"74921"`) at **`833.0 tok/s`** prefill and **`37.19 tok/s`** decode.
 - Full 6-gate `local-ai-registry` Lab acceptance results, vision check, and 1 Hz host memory logs live in `local-ai-registry` under `data/sources/qwen4-35b-a3b-b390-vulkan/`.
