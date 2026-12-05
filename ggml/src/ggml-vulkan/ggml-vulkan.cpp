@@ -3978,7 +3978,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
         // Fast ballot prefix-sum path when the device supports full subgroups; otherwise
         // a shared-memory prefix-sum fallback. Both emit a deterministic ascending list.
-        device->fa_sparse_compact_use_subgroups = device->subgroup_ballot && device->subgroup_require_full_support;
+        device->fa_sparse_compact_use_subgroups = device->subgroup_ballot && device->subgroup_arithmetic && device->subgroup_require_full_support;
         if (device->fa_sparse_compact_use_subgroups) {
             const uint32_t compact_wg = std::max(device->subgroup_size, (compact_max / device->subgroup_size) * device->subgroup_size);
             const uint32_t compact_num_sg = compact_wg / device->subgroup_size;
@@ -7909,9 +7909,15 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
     uint32_t padded_n = qy_needs_dequant ? ROUNDUP_POW2(ne11, pipeline->wg_denoms[1]) : ne11;
+    // Pad F16 staged B row stride by +64 elems (+128 B) on Intel Xe2/Xe3 when K >= 4096 is a multiple of 2048
+    // to break power-of-2 (8 KB / 16 KB) L1/L2 cache-set aliasing across rows.
+    const bool y_pad_stride_b = y_needs_reformat && y_kernel_type == GGML_TYPE_F16 &&
+                                ctx->device->vendor_id == VK_VENDOR_ID_INTEL && ctx->device->architecture == INTEL_XE2 &&
+                                ne10 >= 4096 && (ne10 % 2048 == 0) && ne12 == 1 && ne13 == 1;
+    const uint32_t y_staged_stride = y_pad_stride_b ? (uint32_t)(ne10 + 64) : (uint32_t)ne10;
     const uint64_t x_ne = ggml_nelements(src0);
     // 128 elements per Q8_1 x4 block
-    const uint64_t y_ne = padded_n * ne10 * ne12 * ne13;
+    const uint64_t y_ne = (uint64_t)padded_n * y_staged_stride * ne12 * ne13;
     const uint64_t d_ne = ggml_nelements(dst);
 
     const uint64_t qx_sz = ggml_type_size(src0->type) * x_ne / ggml_blck_size(src0->type);
@@ -7930,7 +7936,17 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         to_fp16_vk_0 = ggml_vk_get_to_fp16(ctx, src0->type);
     }
     if (y_needs_reformat) {
-        to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
+        if (y_pad_stride_b) {
+            ggml_tensor y_staged_dst = *src1;
+            y_staged_dst.type = y_kernel_type;
+            y_staged_dst.nb[0] = ggml_type_size(y_kernel_type);
+            y_staged_dst.nb[1] = y_staged_dst.nb[0] * y_staged_stride;
+            y_staged_dst.nb[2] = y_staged_dst.nb[1] * ne11;
+            y_staged_dst.nb[3] = y_staged_dst.nb[2] * ne12;
+            to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, &y_staged_dst, y_kernel_type);
+        } else {
+            to_fp16_vk_1 = ggml_vk_get_cpy_pipeline(ctx, src1, nullptr, y_kernel_type);
+        }
     } else {
         to_fp16_vk_1 = ggml_vk_get_to_fp16(ctx, src1->type);
     }
@@ -8032,14 +8048,20 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
     if (y_needs_reformat) {
         if (ctx->prealloc_y_last_pipeline_used != to_fp16_vk_1.get() ||
             ctx->prealloc_y_last_tensor_used != src1 ||
-            ctx->prealloc_y_last_k_padded) {
+            ctx->prealloc_y_last_k_padded != y_pad_stride_b) {
             if (ctx->prealloc_y_need_sync) {
                 ggml_vk_sync_buffers(ctx, subctx);
             }
-            ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
+            if (y_pad_stride_b) {
+                ggml_vk_cpy_to_strided(ctx, subctx, to_fp16_vk_1, src1,
+                    ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0),
+                    1u, y_staged_stride, y_staged_stride * (uint32_t)ne11, y_staged_stride * (uint32_t)(ne11 * ne12));
+            } else {
+                ggml_vk_cpy_to_contiguous(ctx, subctx, to_fp16_vk_1, src1, ggml_vk_subbuffer(ctx, d_Qy, qy_buf_offset), ggml_vk_subbuffer(ctx, d_Y, 0));
+            }
             ctx->prealloc_y_last_pipeline_used = to_fp16_vk_1.get();
             ctx->prealloc_y_last_tensor_used = src1;
-            ctx->prealloc_y_last_k_padded = false;
+            ctx->prealloc_y_last_k_padded = y_pad_stride_b;
         }
     }
     if (quantize_y) {
@@ -8074,7 +8096,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     // column stride in bytes of the B buffer: raw src1 keeps its own stride, staging buffers are tightly packed
     const uint64_t b_col_bytes = (y_needs_reformat || qy_needs_dequant || quantize_y)
-        ? (quantize_y ? (uint64_t)(ne10 / ggml_blck_size(GGML_TYPE_Q8_1)) * ggml_type_size(GGML_TYPE_Q8_1) : (uint64_t)ne10 * sizeof(ggml_fp16_t))
+        ? (quantize_y ? (uint64_t)(ne10 / ggml_blck_size(GGML_TYPE_Q8_1)) * ggml_type_size(GGML_TYPE_Q8_1) : (uint64_t)y_staged_stride * sizeof(ggml_fp16_t))
         : (uint64_t)src1->nb[1];
 
     // compute
@@ -8083,7 +8105,7 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
         { d_X, x_buf_offset, x_range }, { d_Y, y_buf_offset, y_range },
         ggml_vk_subbuffer(ctx, d_D, d_buf_offset), { ctx->prealloc_split_k, 0, split_k_size },
         ne01, ne11, ne10,
-        ne10, ne10, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
+        ne10, y_staged_stride, stride_d, stride_batch_x, stride_batch_y, stride_batch_d,
         split_k, stream_k_groups, ne12*ne13, ne02, ne12, r2, r3, padded_n,
         b_col_bytes, (uint64_t)dst->nb[1]
     );  // NOLINT
@@ -8166,6 +8188,10 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
         }
 
         if (k < 2048) {
+            return false;
+        }
+        // Small-M, large-K Q8_0 projections (e.g. Qwen4 HC m=260, k=8192): skip Q8_1 quantization + barrier overhead
+        if (device->architecture == vk_device_architecture::INTEL_XE2 && src0_type == GGML_TYPE_Q8_0 && m <= 512 && k >= 4096) {
             return false;
         }
 

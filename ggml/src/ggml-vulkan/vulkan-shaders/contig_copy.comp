@@ -4,12 +4,37 @@
 #include "generic_unary_head.glsl"
 
 #extension GL_EXT_control_flow_attributes : require
+#if defined(VEC4_F32_F16)
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout (binding = 0) readonly buffer A4 { vec4 data_a4[]; };
+layout (binding = 1) writeonly buffer D4 { f16vec4 data_d4[]; };
+#elif defined(VEC4_F32_BF16)
+layout (binding = 0) readonly buffer A4 { vec4 data_a4[]; };
+layout (binding = 1) writeonly buffer D4 { uvec2 data_d4[]; };
+#endif
 
 const uint num_threads = 128;
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
+#if defined(VEC4_F32_F16) || defined(VEC4_F32_BF16)
+    const uint aoff = get_aoffset();
+    const uint doff = get_doffset();
+    const uint wg_base = gl_WorkGroupID.z * 262144u + gl_WorkGroupID.y * 512u;
+    if (gl_WorkGroupID.x == 0u && wg_base + 512u <= p.ne && ((aoff | doff) & 3u) == 0u) {
+        const uint i4 = (wg_base >> 2u) + gl_LocalInvocationID.x;
+#if defined(VEC4_F32_F16)
+        data_d4[(doff >> 2u) + i4] = f16vec4(data_a4[(aoff >> 2u) + i4]);
+#elif defined(VEC4_F32_BF16)
+        const vec4 v = data_a4[(aoff >> 2u) + i4];
+        data_d4[(doff >> 2u) + i4] = uvec2(
+            uint(fp32_to_bf16(v.x)) | (uint(fp32_to_bf16(v.y)) << 16u),
+            uint(fp32_to_bf16(v.z)) | (uint(fp32_to_bf16(v.w)) << 16u));
+#endif
+        return;
+    }
+#endif
     uint idx = get_idx();
 
     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
