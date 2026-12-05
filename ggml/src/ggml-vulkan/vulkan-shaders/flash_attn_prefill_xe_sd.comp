@@ -81,6 +81,7 @@ layout (constant_id = 11) const uint gqa_fold = 8;
 #define INDEXED_BIAS_BIT (1 << 4)
 #define SINK_ENABLE_BIT (1 << 16)
 #define SINK_PER_TOK_BIT (1 << 17)
+#define MASK_FIRST_BIT (1u << 18)
 
 const bool aligned_q_stride = (Flags & UNALIGNED_Q_STRIDE_BIT) == 0;
 const bool seq_boundary_check = (Flags & UNALIGNED_SEQ_LEN_BIT) != 0;
@@ -279,13 +280,13 @@ void main() {
     const uint loop_end = (kv_end + step_p - 1u) / step_p;
     const uint p_beg = loop_beg * step_p;
 
-    uint k_off[kv_loops];
+    uint k_rc_off[kv_loops];
     uint ksh_m2x4[kv_loops];
     [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
         const uint fidx = idx * WorkGroupSize + wg_lane;
         const uint r = fidx / k_cols_m2x4;
         const uint c8 = fidx % k_cols_m2x4;
-        k_off[idx] = k_base_m2x4 + (p_beg + r) * k_stride_m2x4 + c8;
+        k_rc_off[idx] = k_base_m2x4 + r * k_stride_m2x4 + c8;
         ksh_m2x4[idx] = ((c8 >> 1u) * step_p * TK + r * TK) / 8u + (c8 & 1u);
     }
 
@@ -323,19 +324,24 @@ void main() {
 
     const uint r_self = sg * TN + lane;
     const uint msh_row_off = msh_base + (sg_o_r_row * TN + lane) * step_p;
+    const bool mask_first = mask_in_shmem && !seq_boundary_check && ((p.flag & MASK_FIRST_BIT) != 0u);
 
     for (uint loop = loop_beg; loop < loop_end; ++loop) {
         const uint p_start = loop * step_p;
         const bool is_last = seq_boundary_check && (p_start + step_p > p.nek1);
         const uint valid_slot = (loop - loop_beg) % 3u;
+        const uint p_tile_off = p_start * k_stride_m2x4;
 
         // Stage 1: All subgroups cooperatively load K -> Region A and mask -> Region E.
-        [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
-            if (kv_exact || (idx * WorkGroupSize + wg_lane < kv_m2x4_total)) {
-                const uint ko = is_last ? min(k_off[idx], k_seq_boundary) : k_off[idx];
-                F16M2x4Poolsh.M2x4sh[ksh_m2x4[idx]] = data_km2x4[ko];
+        // When mask_first (sparse QSA prefill), load the 1 KB mask first and skip the 16 KB K load on all-(-inf) tiles.
+        if (!mask_first) {
+            [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
+                if (kv_exact || (idx * WorkGroupSize + wg_lane < kv_m2x4_total)) {
+                    const uint ko_raw = k_rc_off[idx] + p_tile_off;
+                    const uint ko = is_last ? min(ko_raw, k_seq_boundary) : ko_raw;
+                    F16M2x4Poolsh.M2x4sh[ksh_m2x4[idx]] = data_km2x4[ko];
+                }
             }
-            k_off[idx] += step_p * k_stride_m2x4;
         }
 
         if (mask_in_shmem) {
@@ -392,6 +398,15 @@ void main() {
                 }
                 continue;
             }
+        }
+
+        if (mask_first) {
+            [[unroll]] for (uint idx = 0; idx < kv_loops; ++idx) {
+                if (kv_exact || (idx * WorkGroupSize + wg_lane < kv_m2x4_total)) {
+                    F16M2x4Poolsh.M2x4sh[ksh_m2x4[idx]] = data_km2x4[k_rc_off[idx] + p_tile_off];
+                }
+            }
+            barrier();
         }
 
         // Stage 2: sg_o_c in {0, 1} compute Q*K into plain float Pf[] (single KMat & no coopmat across barrier -> 0 spills);

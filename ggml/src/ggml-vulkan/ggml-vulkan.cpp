@@ -3956,11 +3956,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             const std::string name = std::string(st.is_q8 ? "xe_fa_decode_mla_q8_hsk" : "xe_fa_decode_mla_hsk") +
                                      std::to_string(st.HSK) + "_g" + std::to_string(st.G) +
                                      "_t" + std::to_string(st.T) + "_qs" + std::to_string(st.qk_split) +
-                                     "_sp" + std::to_string(st.step_p) + "_vk" + std::to_string(st.v_is_k);
-            const std::vector<uint32_t> sc = { 256u, st.HSK, st.HSV, st.G, st.T, st.qk_split, st.v_is_k, st.shmem_bytes, st.step_p };
+                                     "_sp" + std::to_string(st.step_p) + "_vk" + std::to_string(st.v_is_k) +
+                                     (st.is_sparse ? "_sparse" : "");
+            const std::vector<uint32_t> sc = { 256u, st.HSK, st.HSV, st.G, st.T, st.qk_split, st.v_is_k, st.shmem_bytes, st.step_p, st.is_sparse };
             const void * spv = st.is_q8 ? (const void *) fa_decode_mla_xe_q8_cm1_data : (const void *) fa_decode_mla_xe_cm1_data;
             const size_t spv_len = st.is_q8 ? fa_decode_mla_xe_q8_cm1_len : fa_decode_mla_xe_cm1_len;
-            ggml_vk_create_pipeline(device, it.second, name.c_str(), spv_len, spv, "main", 6,
+            ggml_vk_create_pipeline(device, it.second, name.c_str(), spv_len, spv, "main", 7,
                                     sizeof(vk_xe_fa_mla_push_constants), { 1, 1, 1 }, sc, 1, false, true, 16);
         }
     }
@@ -4374,10 +4375,12 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     // large-k fallback: one workgroup per row, radix-select instead of a full sort. The QSA
     // variant (spec constant 1) additionally gathers the qwen4 indexer input on the fly.
     {
-        const uint32_t BLOCK_SIZE = 1u << std::min(10u, device->max_workgroup_size_log2);
+        const uint32_t BLOCK_SIZE = (device->vendor_id == VK_VENDOR_ID_INTEL && device->architecture == INTEL_XE2)
+            ? 256u
+            : (1u << std::min(10u, device->max_workgroup_size_log2));
         // the bucket scan needs one invocation per radix bucket
         if (BLOCK_SIZE >= 256) {
-            if (device->subgroup_arithmetic && device->subgroup_require_full_support) {
+            if (device->subgroup_arithmetic && device->subgroup_ballot && device->subgroup_vote && device->subgroup_require_full_support) {
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_f32, "topk_radix_f32", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 0, device->subgroup_size}, 1, true, true, device->subgroup_size);
                 ggml_vk_create_pipeline2(device, device->pipeline_topk_radix_qsa, "topk_radix_qsa", topk_radix_select_f32_subgroup_len, topk_radix_select_f32_subgroup_data, "main", 5, sizeof(vk_op_topk_radix_push_constants), {BLOCK_SIZE, 1, 1}, {BLOCK_SIZE, 1, device->subgroup_size}, 1, true, true, device->subgroup_size);
             } else {
@@ -10528,6 +10531,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const int32_t mla_n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
         const bool mla_prefer_sparse = !mla_disable_sparse && mla_n_kv_max > 0 && mask && (uint32_t) nem0 == KV &&
                                        (int64_t) KV >= std::max<int64_t>(4096, 2 * (int64_t) mla_n_kv_max);
+        const bool mla_use_sparse = mla_prefer_sparse && nem2 == 1u && nem1 >= (uint32_t) neq1;
 
         auto mla_aligned_16 = [&](const ggml_tensor * t) {
             return (t->nb[1] % 16) == 0 && (t->nb[2] % 16) == 0 && (t->nb[3] % 16) == 0 &&
@@ -10555,12 +10559,13 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                ctx->device->properties.deviceID != 0xFD80 &&
                                ctx->device->properties.deviceID != 0xFD81;
         const uint32_t mla_req_kv = (mla_mode >= 2) ? 1u : ((uint32_t) neq1 > 8u ? (mla_kv_q8 ? 512u : 1024u) : mla_min_kv);
+        const bool mla_sparse_prefill = mla_use_sparse && (int64_t) KV >= 16 * (int64_t) mla_n_kv_max;
         const bool mla_shape_ok = (mla_kv_f16 || mla_kv_q8) &&
                                   q->type == GGML_TYPE_F32 &&
                                   mask != nullptr && mask->type == GGML_TYPE_F16 && mask->ne[0] >= KV &&
-                                  !has_indexed_bias && !mla_prefer_sparse &&
+                                  !has_indexed_bias && (!mla_prefer_sparse || mla_use_sparse) &&
                                   mla_max_bias == 0.0f && mla_softcap == 0.0f &&
-                                  (uint32_t) neq1 >= 1u && (uint32_t) neq1 <= mla_max_n &&
+                                  (uint32_t) neq1 >= 1u && ((uint32_t) neq1 <= mla_max_n || mla_sparse_prefill) &&
                                   mla_G >= 1u && mla_G <= 64u && (uint64_t) mla_G * nek2 == (uint64_t) neq2 &&
                                   nek2 == nev2 && nek3 == nev3 && neq3 % nek3 == 0 &&
                                   KV >= mla_req_kv &&
@@ -10574,7 +10579,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const uint32_t v_is_k = (v_buf.buffer == k_buf.buffer && v_buf.offset == k_buf.offset &&
                                      nbk1 == nbv1 && nbk2 == nbv2 && nbk3 == nbv3) ? 1u : 0u;
             static const uint32_t mla_max_r = getenv("GGML_VK_XE_FA_MLA_MAX_R") ? (uint32_t) std::min(64, std::max(16, atoi(getenv("GGML_VK_XE_FA_MLA_MAX_R")))) : 64u;
-            const uint32_t t_tile = std::min<uint32_t>((uint32_t) neq1, std::max<uint32_t>(1u, mla_max_r / mla_G));
+            const uint32_t t_tile = mla_use_sparse ? 1u : std::min<uint32_t>((uint32_t) neq1, std::max<uint32_t>(1u, mla_max_r / mla_G));
             const uint32_t n_t_tiles = CEIL_DIV((uint32_t) neq1, t_tile);
             const uint32_t R = mla_G * t_tile;
             const uint32_t n_rtiles = CEIL_DIV(R, 16u); // 1..4
@@ -10590,16 +10595,23 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
             const uint32_t p_part_bytes = (qk_split - 1u) * Wr * step_p * 4u;
             const uint32_t reg_b_bytes = Wr * step_p * 2u + Wr * 4u;
             const bool reuse_k_tail = (v_is_k != 0u) && (HSK > HSV) && ((k_bytes - v_bytes) >= reg_b_bytes);
-            const uint32_t shmem_bytes = reuse_k_tail ? (k_bytes + p_part_bytes) : (k_bytes + p_part_bytes + reg_b_bytes);
+            const uint32_t shmem_base = reuse_k_tail ? (k_bytes + p_part_bytes) : (k_bytes + p_part_bytes + reg_b_bytes);
+            const uint32_t shmem_bytes = shmem_base + (mla_use_sparse ? (step_p * 4u) : 0u);
+
+            const uint64_t mla_sparse_idx_size = mla_use_sparse
+                ? sizeof(int32_t) * (uint64_t) mla_n_kv_max * nem1 * nem2 * nem3
+                : 0ull;
 
             if (shmem_bytes <= ctx->device->properties.limits.maxComputeSharedMemorySize &&
-                (uint64_t) nek2 * n_t_tiles <= ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
+                (uint64_t) nek2 * n_t_tiles <= ctx->device->properties.limits.maxComputeWorkGroupCount[0] &&
+                mla_sparse_idx_size <= ctx->device->properties.limits.maxStorageBufferRange) {
+                const uint32_t eff_kv = mla_use_sparse ? (uint32_t) mla_n_kv_max : KV;
                 const uint32_t base_wgs = (uint32_t) nek2 * n_t_tiles * (uint32_t) neq3;
                 const uint32_t target_splits = std::max<uint32_t>(1u, CEIL_DIV(mla_target_wgs, std::max<uint32_t>(1u, base_wgs)));
                 const uint32_t min_split_kv = std::max<uint32_t>(mla_min_split_env, step_p * 2u);
-                uint32_t split_kv = std::max<uint32_t>(min_split_kv, CEIL_DIV(KV, target_splits));
+                uint32_t split_kv = std::max<uint32_t>(min_split_kv, CEIL_DIV(eff_kv, target_splits));
                 split_kv = CEIL_DIV(split_kv, step_p) * step_p;
-                uint32_t k_num = CEIL_DIV(KV, split_kv);
+                uint32_t k_num = CEIL_DIV(eff_kv, split_kv);
                 const uint64_t split_k_size = (k_num > 1u)
                     ? ((uint64_t) HSV * ne1 * sizeof(float) + (uint64_t) ne1 * sizeof(float) * 2u) * (uint64_t) k_num * ne2 * ne3
                     : 0ull;
@@ -10607,11 +10619,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                    k_num > ctx->device->properties.limits.maxComputeWorkGroupCount[1] ||
                                    dst->nb[3] != (size_t) ne2 * ne1 * HSV * sizeof(float))) {
                     k_num = 1u;
-                    split_kv = CEIL_DIV(KV, step_p) * step_p;
+                    split_kv = CEIL_DIV(eff_kv, step_p) * step_p;
                 }
 
                 const uint32_t is_q8 = mla_kv_q8 ? 1u : 0u;
-                const vk_xe_fa_mla_pipeline_state st = { HSK, HSV, mla_G, t_tile, qk_split, v_is_k, shmem_bytes, step_p, is_q8 };
+                const uint32_t is_sparse = mla_use_sparse ? 1u : 0u;
+                const vk_xe_fa_mla_pipeline_state st = { HSK, HSV, mla_G, t_tile, qk_split, v_is_k, shmem_bytes, step_p, is_q8, is_sparse };
                 vk_pipeline pipeline;
                 {
                     std::lock_guard<std::mutex> guard(ctx->device->compile_mutex);
@@ -10624,6 +10637,20 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     }
                 }
                 ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+                vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
+                    ? ctx->device->pipeline_fa_sparse_compact_subgroup
+                    : ctx->device->pipeline_fa_sparse_compact;
+                if (mla_use_sparse) {
+                    const uint64_t sparse_idx_size = sizeof(int32_t) * (uint64_t) mla_n_kv_max * nem1 * nem2 * nem3;
+                    ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
+                    if (ctx->prealloc_size_y < sparse_idx_size) {
+                        ctx->prealloc_size_y = sparse_idx_size;
+                        ggml_vk_preallocate_buffers(ctx, subctx);
+                    }
+                    if (ctx->prealloc_y_need_sync) {
+                        ggml_vk_sync_buffers(ctx, subctx);
+                    }
+                }
                 if (k_num > 1u) {
                     ggml_pipeline_request_descriptor_sets(ctx, ctx->device->pipeline_flash_attn_split_k_reduce, 1);
                     if (ctx->prealloc_size_split_k < split_k_size) {
@@ -10641,7 +10668,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     const std::string key = std::to_string(neq1) + "x" + std::to_string(KV) + (is_q8 ? " q8_0 xe_fa_mla hsk=" : " f16 xe_fa_mla hsk=") +
                                             std::to_string(HSK) + " g=" + std::to_string(mla_G) + " ttile=" + std::to_string(t_tile) +
                                             " qks=" + std::to_string(qk_split) + " vk=" + std::to_string(v_is_k) +
-                                            " splits=" + std::to_string(k_num) + " shmem=" + std::to_string(shmem_bytes);
+                                            " splits=" + std::to_string(k_num) + " shmem=" + std::to_string(shmem_bytes) +
+                                            " sparse=" + std::to_string(is_sparse) + " eff_kv=" + std::to_string(eff_kv);
                     if (seen.insert(key).second) {
                         fprintf(stderr, "ggml_vk_flash_attn: %s\n", key.c_str());
                     }
@@ -10649,7 +10677,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
                 const uint32_t kv_stride_div = is_q8 ? 1u : 16u;
                 const vk_xe_fa_mla_push_constants pc = {
-                    KV, (uint32_t) neq1, (uint32_t) neq2, (uint32_t) neq3,
+                    eff_kv, (uint32_t) neq1, (uint32_t) neq2, (uint32_t) neq3,
                     (uint32_t) nek2,
                     nem1, nem2, nem3,
                     (uint32_t)(nbq1 / 4), (uint32_t)(nbq2 / 4), (uint32_t)(nbq3 / 4),
@@ -10665,11 +10693,29 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                 vk_subbuffer mask_buf = ggml_vk_tensor_subbuffer(ctx, mask);
                 vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
                 vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst);
+                vk_subbuffer sparse_buf = mla_use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
+
+                if (mla_use_sparse) {
+                    ctx->prealloc_y_last_pipeline_used = nullptr;
+                    ctx->prealloc_y_last_tensor_used = nullptr;
+                    const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
+                        KV,
+                        nem1,
+                        nem2,
+                        (uint32_t)(mask->nb[1] / sizeof(ggml_fp16_t)),
+                        (uint32_t)(mask->nb[2] / sizeof(ggml_fp16_t)),
+                        (uint32_t)(mask->nb[3] / sizeof(ggml_fp16_t)),
+                        (uint32_t) mla_n_kv_max,
+                    };
+                    ggml_vk_dispatch_pipeline(ctx, subctx, sparse_compact_pipeline,
+                        { mask_buf, sparse_buf }, sc_pc, { nem1, nem2, nem3 });
+                    ggml_vk_sync_buffers(ctx, subctx);
+                }
 
                 if (k_num > 1u) {
                     vk_subbuffer split_k_buf = ggml_vk_subbuffer(ctx, ctx->prealloc_split_k, 0);
                     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf },
+                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, split_k_buf, sparse_buf },
                         pc, { (uint32_t) nek2 * n_t_tiles, k_num, (uint32_t) neq3 });
                     ggml_vk_sync_buffers(ctx, subctx);
                     const vk_op_flash_attn_split_k_reduce_push_constants pc2 = { HSV, (uint32_t) ne1, (uint32_t) ne2, (uint32_t) ne3, k_num, sinks_mode };
@@ -10679,8 +10725,11 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                     ctx->prealloc_split_k_need_sync = true;
                 } else {
                     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
-                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf },
+                        { q_buf, k_buf, v_buf, mask_buf, sinks_buf, dst_buf, sparse_buf },
                         pc, { (uint32_t) nek2 * n_t_tiles, 1u, (uint32_t) neq3 });
+                }
+                if (mla_use_sparse) {
+                    ctx->prealloc_y_need_sync = true;
                 }
                 return;
             }
@@ -11291,7 +11340,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
                                              (uint32_t)nem1, (uint32_t)nem2, (uint32_t)nem3,
                                              q_stride, head_stride_q, row_stride_k, head_stride_k, row_stride_v, head_stride_v,
                                              batch_stride_q, batch_stride_k, batch_stride_v, batch_stride_o,
-                                             ((sinks != nullptr) ? (1u << 16) : 0u) | (sinks_per_tok ? (1u << 17) : 0u), scale, n_bias_bins,
+                                             ((sinks != nullptr) ? (1u << 16) : 0u) | (sinks_per_tok ? (1u << 17) : 0u) | ((n_kv_max > 0 && (int64_t)nek1 > n_kv_max) ? (1u << 18) : 0u), scale, n_bias_bins,
                                              (uint32_t)nek1, 1u };
 
         if (xe_fa_use_2phases) {
@@ -14747,9 +14796,10 @@ void ggml_vk_topk(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_
         }
     }
 
-    // tournament path is faster where it fits; use radix-select only past its k limit
+    // tournament path is faster for small k; use O(N) single-pass radix-select for large k (>= 128) or past the tournament limit
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(k)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr) {
+    if (ctx->device->pipeline_topk_radix_f32 != nullptr &&
+        (k >= 128u || k_min_pipeline >= num_topk_pipelines || ctx->device->pipeline_topk_f32[k_min_pipeline] == nullptr)) {
         vk_pipeline pipeline = ctx->device->pipeline_topk_radix_f32;
         GGML_ASSERT(pipeline != nullptr);
 
@@ -18439,7 +18489,7 @@ bool ggml_vk_can_fuse_topk_qsa(ggml_backend_vk_context * ctx, const struct ggml_
 
     // only worth it in the radix regime; small k uses the faster tournament unfused
     const uint32_t k_min_pipeline = std::max((uint32_t) log2f(float(width)) + 1, ctx->device->subgroup_size_log2);
-    if (k_min_pipeline < num_topk_pipelines && ctx->device->pipeline_topk_f32[k_min_pipeline]) {
+    if (width < 128 && k_min_pipeline < num_topk_pipelines && ctx->device->pipeline_topk_f32[k_min_pipeline]) {
         return false;
     }
     return true;

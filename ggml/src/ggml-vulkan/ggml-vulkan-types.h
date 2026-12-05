@@ -490,11 +490,11 @@ struct vk_fadq_pipeline_state {
 
 // top3-hillclimb: single-pass split-K coopmat decode for wide-head f16/q8_0 MLA/512/256 (flash_attn_decode_mla_xe.comp)
 struct vk_xe_fa_mla_pipeline_state {
-    uint32_t HSK, HSV, G, T, qk_split, v_is_k, shmem_bytes, step_p, is_q8;
+    uint32_t HSK, HSV, G, T, qk_split, v_is_k, shmem_bytes, step_p, is_q8, is_sparse;
 
     bool operator<(const vk_xe_fa_mla_pipeline_state &b) const {
-        return std::tie(HSK, HSV, G, T, qk_split, v_is_k, shmem_bytes, step_p, is_q8) <
-               std::tie(b.HSK, b.HSV, b.G, b.T, b.qk_split, b.v_is_k, b.shmem_bytes, b.step_p, b.is_q8);
+        return std::tie(HSK, HSV, G, T, qk_split, v_is_k, shmem_bytes, step_p, is_q8, is_sparse) <
+               std::tie(b.HSK, b.HSV, b.G, b.T, b.qk_split, b.v_is_k, b.shmem_bytes, b.step_p, b.is_q8, b.is_sparse);
     }
 };
 
