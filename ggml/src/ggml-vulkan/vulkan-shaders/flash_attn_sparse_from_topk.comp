@@ -1,0 +1,148 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+
+// Direct O(n_top) sparse index compaction from TOP_K_MASK inputs (top_k, score, pool_idxs, tail_idxs)
+// into per-row ascending KV index lists of length n_kv_max (-1 padded), bypassing dense TOP_K_MASK
+// materialization and O(KV) sparse compaction when the downstream attention uses sparse execution
+// with an all-zero keep mask.
+#define WG_SIZE 256
+#define MAX_TOP 512
+
+layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0, std430) readonly buffer K { int data_k[]; };
+layout(binding = 1, std430) readonly buffer S { uint data_s[]; };
+layout(binding = 2, std430) readonly buffer B { int data_b[]; };
+layout(binding = 3, std430) readonly buffer E { int data_e[]; };
+layout(binding = 4, std430) writeonly buffer I { int data_i[]; };
+
+layout(push_constant) uniform parameter {
+    uint n_kv;
+    uint n_top;
+    uint n_pick;
+    uint n_blk;
+    uint n_extra;
+    uint has_score;
+    uint n_kv_max;
+    uint nem1;
+    uint nem2;
+    uint k_offset;
+    uint s_offset;
+    uint b_offset;
+    uint e_offset;
+} p;
+
+shared uint s_p[MAX_TOP];
+shared uint sh_n_live;
+shared uint sh_total;
+
+// score > -inf (matches top_k_mask.comp)
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+uint load_pick(const uint row, const uint i) {
+    if (i >= p.n_top) {
+        return 0xFFFFFFFFu;
+    }
+    const int pick = data_k[p.k_offset + row * p.n_top + i];
+    if (pick < 0 || uint(pick) >= p.n_pick) {
+        return 0xFFFFFFFFu;
+    }
+    if (p.has_score != 0u && !is_live(data_s[p.s_offset + row * p.n_pick + uint(pick)])) {
+        return 0xFFFFFFFFu;
+    }
+    if (p.n_blk == 0u) {
+        return (uint(pick) < p.n_kv) ? uint(pick) : 0xFFFFFFFFu;
+    }
+    const int c0 = data_b[p.b_offset + uint(pick) * p.n_blk];
+    if (c0 < 0 || uint(c0) >= p.n_kv) {
+        return 0xFFFFFFFFu;
+    }
+    return uint(pick);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    const uint i1  = gl_WorkGroupID.x;
+    const uint i2  = gl_WorkGroupID.y;
+    const uint i3  = gl_WorkGroupID.z;
+
+    const uint row      = (i3 * p.nem2 + i2) * p.nem1 + i1;
+    const uint out_base = row * p.n_kv_max;
+
+    s_p[tid]           = load_pick(row, tid);
+    s_p[tid + WG_SIZE] = load_pick(row, tid + WG_SIZE);
+    barrier();
+
+    // 9-stage bitonic sort of 512 entries: compacts all valid picks to [0..n_live-1]
+    // in ascending order (for L3 lockstep reuse across tokens) with 0xFFFFFFFFu at tail.
+    for (uint k = 2u; k <= MAX_TOP; k <<= 1u) {
+        for (uint j = k >> 1u; j > 0u; j >>= 1u) {
+            const uint mask = j - 1u;
+            const uint a    = ((tid & ~mask) << 1u) | (tid & mask);
+            const uint b    = a + j;
+            const uint va   = s_p[a];
+            const uint vb   = s_p[b];
+            const bool asc  = ((a & k) == 0u);
+            if ((va > vb) == asc) {
+                s_p[a] = vb;
+                s_p[b] = va;
+            }
+            barrier();
+        }
+    }
+
+    if (tid == 0u) {
+        sh_n_live = (s_p[0] == 0xFFFFFFFFu) ? 0u : (s_p[MAX_TOP - 1u] != 0xFFFFFFFFu ? MAX_TOP : 0u);
+    }
+    barrier();
+
+    for (uint i = tid; i < MAX_TOP - 1u; i += WG_SIZE) {
+        if (s_p[i] != 0xFFFFFFFFu && s_p[i + 1u] == 0xFFFFFFFFu) {
+            sh_n_live = i + 1u;
+        }
+    }
+    barrier();
+
+    const uint n_live = sh_n_live;
+    uint base_cells = 0u;
+    if (p.n_blk == 0u) {
+        base_cells = min(n_live, p.n_kv_max);
+        for (uint i = tid; i < base_cells; i += WG_SIZE) {
+            data_i[out_base + i] = int(s_p[i]);
+        }
+    } else {
+        base_cells = min(n_live * p.n_blk, p.n_kv_max);
+        for (uint i = tid; i < n_live; i += WG_SIZE) {
+            const uint pick = s_p[i];
+            const uint b_base = p.b_offset + pick * p.n_blk;
+            const uint d_base = i * p.n_blk;
+            for (uint k = 0u; k < p.n_blk; ++k) {
+                if (d_base + k < p.n_kv_max) {
+                    const int c = data_b[b_base + k];
+                    data_i[out_base + d_base + k] = (c >= 0 && uint(c) < p.n_kv) ? c : -1;
+                }
+            }
+        }
+    }
+
+    if (tid == 0u) {
+        uint tot = base_cells;
+        for (uint k = 0u; k < p.n_extra && tot < p.n_kv_max; ++k) {
+            const int c = data_e[p.e_offset + row * p.n_extra + k];
+            if (c >= 0 && uint(c) < p.n_kv) {
+                data_i[out_base + tot] = c;
+                tot++;
+            }
+        }
+        sh_total = tot;
+    }
+    barrier();
+
+    const uint total = sh_total;
+    for (uint i = total + tid; i < p.n_kv_max; i += WG_SIZE) {
+        data_i[out_base + i] = -1;
+    }
+}

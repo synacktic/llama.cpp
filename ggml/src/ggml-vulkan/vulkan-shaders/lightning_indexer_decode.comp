@@ -15,8 +15,9 @@
 #define KEYS_WG   (WG_SIZE / SG_SIZE)
 #define H_CHUNK   8
 
-layout(constant_id = 0) const uint T_TILE = 1;
-layout(constant_id = 1) const uint K_F32  = 0;
+layout(constant_id = 0) const uint T_TILE   = 1;
+layout(constant_id = 1) const uint K_F32    = 0;
+layout(constant_id = 2) const uint K_GATHER = 0;
 
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
@@ -26,6 +27,7 @@ layout(binding = 1) readonly buffer KBufV4   { vec4 k_v4[]; };
 layout(binding = 2) readonly buffer WBuf     { float weights[]; };
 layout(binding = 3) readonly buffer MBuf     { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf  { float dst[]; };
+layout(binding = 5) readonly buffer KIdxBuf  { int k_idx[]; };
 
 layout(push_constant) uniform PushConstants {
     uint n_kv;
@@ -58,7 +60,8 @@ void main() {
     f16vec4 k0 = f16vec4(0.0);
     f16vec4 k1 = f16vec4(0.0);
     if (ik < n_kv) {
-        const uint k_off = (ik * k_nb2 + s * k_nb3) >> 4u;
+        const uint k_row = (K_GATHER != 0u) ? uint(k_idx[ik]) : ik;
+        const uint k_off = (k_row * k_nb2 + s * k_nb3) >> 4u;
         if (K_F32 != 0u) {
             k0 = f16vec4(k_v4[k_off + lane * 2u + 0u]);
             k1 = f16vec4(k_v4[k_off + lane * 2u + 1u]);

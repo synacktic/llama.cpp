@@ -175,8 +175,10 @@ void main() {
     const uint sg = gl_SubgroupID;
     const uint wg_lane = sg * SubGroupSize + lane;
 
-    const uint head_k_idx = gl_WorkGroupID.x % p.nek2;
-    const uint t_tile_idx = gl_WorkGroupID.x / p.nek2;
+    const uint n_t_tiles = (p.neq1 + T_TILE - 1u) / T_TILE;
+    const bool head_major = (SPARSE != 0u) && (n_t_tiles >= 16u);
+    const uint head_k_idx = head_major ? (gl_WorkGroupID.x / n_t_tiles) : (gl_WorkGroupID.x % p.nek2);
+    const uint t_tile_idx = head_major ? (gl_WorkGroupID.x % n_t_tiles) : (gl_WorkGroupID.x / p.nek2);
     const uint t_base = t_tile_idx * T_TILE;
     const uint split_idx = gl_WorkGroupID.y;
     const uint batch_idx = gl_WorkGroupID.z;
@@ -506,7 +508,9 @@ void main() {
                 [[unroll]] for (uint idx = 0u; idx < STEP_P; ++idx) {
                     const int kv_row = I32Poolsh.I32sh[idxsh_base + idx];
                     if (kv_row >= 0) {
-                        Pf[idx] += m_row_ok ? float(data_m[m_row_off + uint(kv_row)]) : 0.0f;
+                        if (SPARSE == 1u && m_row_ok) {
+                            Pf[idx] += float(data_m[m_row_off + uint(kv_row)]);
+                        }
                     } else {
                         Pf[idx] = NEG_FLT_MAX_OVER_2;
                     }

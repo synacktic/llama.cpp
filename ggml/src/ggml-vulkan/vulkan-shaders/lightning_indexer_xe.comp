@@ -30,7 +30,8 @@ const uint QSH_F16_BASE = 8192u;  // 16384 / 2
 const uint QSH_V4_BASE  = 2048u;  // 16384 / 8
 const uint WSH_F32_BASE = 5120u;  // 20480 / 4
 
-layout(constant_id = 0) const uint K_F32 = 0;
+layout(constant_id = 0) const uint K_F32    = 0;
+layout(constant_id = 1) const uint K_GATHER = 0;
 
 layout(local_size_x = WG_SIZE, local_size_y = 1, local_size_z = 1) in;
 
@@ -40,6 +41,7 @@ layout(binding = 1) readonly buffer KBufV4   { vec4 k_v4[]; };
 layout(binding = 2) readonly buffer WBuf     { float weights[]; };
 layout(binding = 3) readonly buffer MBuf     { float16_t mask[]; };
 layout(binding = 4) writeonly buffer DstBuf  { float dst[]; };
+layout(binding = 5) readonly buffer KIdxBuf  { int k_idx[]; };
 
 layout(push_constant) uniform PushConstants {
     uint n_kv;
@@ -96,7 +98,8 @@ void main() {
             const uint sub4  = c4 & 3u;    // 0..3
             const uint dst4  = chunk * (BK * 4u) + r * 4u + sub4;
             if (ik0 + r < n_kv) {
-                const uint k_off4 = ((ik0 + r) * k_nb2 + s * k_nb3) >> 4u;
+                const uint k_row  = (K_GATHER != 0u) ? uint(k_idx[ik0 + r]) : (ik0 + r);
+                const uint k_off4 = (k_row * k_nb2 + s * k_nb3) >> 4u;
                 F16V4Poolsh.F16V4sh[dst4] = f16vec4(k_v4[k_off4 + c4]);
             } else {
                 F16V4Poolsh.F16V4sh[dst4] = f16vec4(0.0);
@@ -111,7 +114,8 @@ void main() {
             const uint sub   = c8 & 1u;    // 0..1
             const uint dst_m = chunk * (BK * 2u) + r * 2u + sub;
             if (ik0 + r < n_kv) {
-                const uint k_off = ((ik0 + r) * k_nb2 + s * k_nb3) >> 4u;
+                const uint k_row = (K_GATHER != 0u) ? uint(k_idx[ik0 + r]) : (ik0 + r);
+                const uint k_off = (k_row * k_nb2 + s * k_nb3) >> 4u;
                 F16M2x4Poolsh.M2x4sh[dst_m] = k_m2x4[k_off + c8];
             } else {
                 F16M2x4Poolsh.M2x4sh[dst_m] = f16mat2x4(0.0);

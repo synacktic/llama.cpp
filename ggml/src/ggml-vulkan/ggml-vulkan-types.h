@@ -1120,8 +1120,8 @@ struct vk_device_struct {
     vk_pipeline pipeline_rwkv_wkv7_f32;
     vk_pipeline pipeline_gated_linear_attn_f32;
     vk_pipeline pipeline_lightning_indexer_f32[GGML_TYPE_COUNT];
-    vk_pipeline pipeline_lightning_indexer_decode[2][3]; // [k_f32: 0=f16, 1=f32][T_TILE: 1, 2, 4]
-    vk_pipeline pipeline_lightning_indexer_xe_cm1[2];    // [k_f32: 0=f16, 1=f32]
+    vk_pipeline pipeline_lightning_indexer_decode[2][2][3]; // [k_gather][k_f32: 0=f16, 1=f32][T_TILE: 1, 2, 4]
+    vk_pipeline pipeline_lightning_indexer_xe_cm1[2][2];    // [k_gather][k_f32: 0=f16, 1=f32]
     // [size_idx][kda][replay] where size_idx: 0=d16, 1=d32, 2=d64, 3=d128
     vk_pipeline pipeline_gated_delta_net[4][2][2];
     vk_pipeline pipeline_gated_delta_net_cm[2];
@@ -1150,6 +1150,7 @@ struct vk_device_struct {
 
     vk_pipeline pipeline_fa_sparse_compact;
     vk_pipeline pipeline_fa_sparse_compact_subgroup;
+    vk_pipeline pipeline_fa_sparse_from_topk;
     bool fa_sparse_compact_use_subgroups;
 
     vk_pipeline pipeline_flash_attn_split_k_reduce;
@@ -1482,6 +1483,8 @@ struct ggml_backend_vk_context {
     bool fused_topk_moe_scale {};
     // QSA indexer gather+add+top_k fused into one radix-select
     bool fused_topk_qsa {};
+    bool fused_get_rows_lightning_indexer {};
+    bool fused_topk_mask_fa {};
     bool fused_hc_post_gate {};
     bool fused_ple_conv_silu {};
     bool fused_hc_pre_affine {};
