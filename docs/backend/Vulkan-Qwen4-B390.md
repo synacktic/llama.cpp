@@ -1,6 +1,6 @@
 # Qwen4-35B-A3B on Intel Arc B390 (Panther Lake / Xe3) — Vulkan Backend
 
-This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and upstream Qwen4 / Vulkan support `#33626`, `#33380`, `#33221`, `#33197`) adds Intel Xe2/Xe3 Vulkan kernels, Qwen4 Sparse Attention (QSA) fusions, load-time weight auto-folding, transfer-aware compute-only barriers, fused MTP sync+draft, and model-owned quantized MTP head support so unmodified public Hugging Face `Qwen4-35B-A3B` GGUF weights sustain **~40.8 tok/s** generation (`+50.5%` via built-in MTP) and **>749 tok/s** prefill even at **185K context** on Intel Arc B390 integrated GPUs.
+This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and upstream Qwen4 / Vulkan support `#33626`, `#33380`, `#33221`, `#33197`, `#33778`, `#33705`, `#31764`, `#33777`, `#33709`) adds Intel Xe2/Xe3 Vulkan kernels, Qwen4 Sparse Attention (QSA) fusions, load-time weight auto-folding, transfer-aware compute-only barriers, fused MTP sync+draft, and model-owned quantized MTP head support so unmodified public Hugging Face `Qwen4-35B-A3B` GGUF weights sustain **~42.85 tok/s** generation (`+58.0%` via built-in MTP `n-max=2`) and **>749 tok/s** prefill even at **185K context** on Intel Arc B390 integrated GPUs.
 
 ## Key Changes Over Upstream
 
@@ -42,6 +42,11 @@ This branch (`qwen4-b390-vulkan`, built atop `synacktic/llama.cpp@94b31f9ba` and
 - **Small-M / large-K prefill F16-staging skip**: skips `F32 → F16` B staging in `ggml_vk_mul_mat_q_f16` on Intel Xe2/Xe3 when `m <= 512 && k >= 4096`, cutting `hc_down_inject` (`m=260, k=8192`) from `141.6 ms → 84.9 ms` (`1.66×` faster) and lifting `pp2048 @ d=0` to **`1,313.06 tok/s`** and `pp2048 @ d=16384` to **`1,006.47 tok/s`** (`RMS Δp = 0.000%`).
 - **Zero-copy attention gate (`src/models/qwen4exp.cpp`)**: drops redundant `ggml_cont_2d` on the 3D strided attention `gate` view using strided `SIGMOID_MUL` fusion (`Same top p = 100.000%`, `RMS Δp = 0.000%`).
 
+### 8. Upstream Global MTP `hnorm` (`#33778`), `IQ4_NL` Scalar MMQ (`#31764`) & Safety Fixes (`f2d753f29`)
+- **Global `hc * n_embd` `nextn.hnorm` (`#33778`)**: normalizes the MTP hidden state across the full `hc * n_embd` (`8192`) width instead of per HC stream (`[2048, 4]`), matching vLLM/SGLang reference MTP on self-fed draft steps (`n-max >= 2`). Unlocks `--spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-sampling probabilistic`, raising Mean4 from `40.74 → 42.85 tok/s` (`+5.2%`, winning across all 5 tasks: `code 39.39`, `code_edit 41.83`, `math 47.62`, `prose 42.58`, `story 37.70`) while maintaining 98%+ compute-graph reuse.
+- **Vulkan `rms_norm_mul_rope` OOB clamp (`#33705`) & `IQ4_NL` scalar integer-dot MMQ (`#31764`)**: prevents OOB reads in `rms_norm.comp` and adds `IQ4_NL` scalar MMQ shaders plus accurate shared-memory LUT sizing for `IQ4_NL`/`IQ4_XS`/`MXFP4`/`NVFP4` (`4,735/4,735` `test-backend-ops` PASS).
+- **Server & backend safety (`#33777`, `#33709`)**: clears cached slot prompts on aborted decode and skips zero-size async backend tensor reads.
+
 ## Building From Source (Linux Host)
 
 Mesa 26.2+ (`vulkan-intel`) is required for Intel Panther Lake / Arc B390 ANV support.
@@ -77,7 +82,7 @@ llama.cpp/build/bin/llama-server \
   --flash-attn on --cache-type-k f16 --cache-type-v f16 \
   --batch-size 4096 --ubatch-size 2048 --ctx-checkpoints 4 --cache-ram 0 \
   --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU \
-  --spec-type draft-mtp --spec-draft-n-max 1 --spec-draft-p-min 0 --spec-draft-sampling probabilistic \
+  --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-p-min 0 --spec-draft-sampling probabilistic \
   --jinja --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 \
   --no-webui --metrics
 ```
@@ -105,7 +110,8 @@ Measured on **Intel Arc B390** (Core Ultra X7 358H, Panther Lake / Xe3, 64 GB un
 | Configuration | Mean4 (`code/edit/math/prose`) | Story | Vision (`"Red"`) | Startup | Extra Draft File |
 |---|---:|---:|---:|---:|---|
 | Plain (`f16` KV, no spec) | `27.12` tok/s | `27.31` tok/s | PASS (`26.94` t/s) | 15 s | None |
-| **`draft-mtp` (`n=1`, `prob`, `98304`, `q4_K`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`)** | **`40.82` tok/s (+50.5%)** | **`36.65` tok/s** | **PASS (`37.42` t/s)** | **~17 s** | **None (built-in)** |
+| **`draft-mtp` (`n=2`, `prob`, `98304`, `q4_K`, `fuse_sync`, `#33778` global `hnorm`)** | **`42.85` tok/s (+58.0%)** | **`37.70` tok/s** | **PASS (`43.8+` t/s)** | **~22 s** | **None (built-in)** |
+| `draft-mtp` (`n=1`, `prob`, `98304`, `q4_K`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`) | `40.82` tok/s (+50.5%) | `37.10` tok/s | PASS (`43.83` t/s) | ~23 s | None (built-in) |
 | `draft-mtp` (`n=1`, `prob`, `98304`, `q3_K`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`) | `40.34` tok/s | `36.14` tok/s | PASS (`37.42` t/s) | ~17 s | None (built-in) |
 | `draft-mtp` (`n=1`, `prob`, `98304`, `q4_K` + `--spec-draft-backend-sampling`) | `40.08` tok/s | `36.60` tok/s | — | ~28 s | None (built-in) |
 | `draft-mtp` (`n=1`, `prob`, `98304`, `q4_0`, `fuse_sync`, `COMPUTE_BARRIER_ONLY=1`) | `39.97` tok/s | `36.64` tok/s | — | ~19 s | None (built-in) |
